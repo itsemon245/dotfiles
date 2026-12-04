@@ -64,7 +64,10 @@ def _output(*args: str) -> str:
 
 
 def images() -> list[Image]:
-    ids = sorted(set(_output("images", "--no-trunc", "-q").split()))
+    # Docker 29 leaves untagged images out of the plain listing, so ask for them separately.
+    tagged = _output("images", "--no-trunc", "-q").split()
+    dangling = _output("images", "--no-trunc", "-q", "--filter", "dangling=true").split()
+    ids = sorted(set(tagged + dangling))
     if not ids:
         return []
     found = []

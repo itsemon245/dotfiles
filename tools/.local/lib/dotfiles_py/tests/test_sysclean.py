@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import io
+from contextlib import redirect_stdout
 import json
 import os
 import subprocess
@@ -155,6 +157,18 @@ class CleanTest(TempHome):
         self.assertFalse(old.exists())
         self.assertTrue(new.exists())
 
+    def test_preview_explains_what_age_limits_kept(self) -> None:
+        self.put(".cache/yay/new-package/file", age_days=2)
+        rule = sysclean.Rule("yay", ".cache/yay", 1, min_age_days=30)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            summary = sysclean.clean(1, False, self.config(rule), self.base)
+        self.assertEqual(summary["planned"], 0)
+        self.assertGreater(summary["kept"], 0)
+        self.assertIn("1 folders newer than 30 days kept", out.getvalue())
+        self.assertIn("Nothing to clean at level 1.", out.getvalue())
+        self.assertIn("Try --level 2", out.getvalue())
+
     def test_age_uses_the_newest_file_inside(self) -> None:
         self.put(".cache/yay/mixed/old", age_days=60)
         recent = self.put(".cache/yay/mixed/new")
@@ -288,13 +302,31 @@ class DockerTest(unittest.TestCase):
         for banned in ('"prune"', '"-f"', '"--force"', '"-a"', "shell=True", '"volume", "rm"'):
             self.assertNotIn(banned, source.replace('"pnpm", "store", "prune"', ""))
 
+    def test_listing_includes_dangling_images(self) -> None:
+        listed = {
+            ("images", "--no-trunc", "-q"): "sha256:tagged\n",
+            ("images", "--no-trunc", "-q", "--filter", "dangling=true"): "sha256:loose\n",
+        }
+        inspected = []
+
+        def fake(*args):
+            if args[:2] == ("image", "inspect"):
+                inspected.extend(args[2:])
+                return json.dumps([{"Id": i, "RepoTags": [], "Size": 1, "Created": "2026-01-01T00:00:00+00:00"} for i in args[2:]])
+            return listed[args]
+
+        with patch.object(docker, "_output", side_effect=fake):
+            found = docker.images()
+        self.assertEqual(sorted(inspected), ["sha256:loose", "sha256:tagged"])
+        self.assertEqual(len(found), 2)
+
     def test_docker_failure_skips_docker_rules_only(self) -> None:
         config = sysclean.Config()
         with (
             patch.object(docker, "available", return_value=True),
             patch.object(docker, "images", side_effect=ToolError("boom")),
         ):
-            self.assertEqual(sysclean.docker_images(3, config), ([], [], "boom"))
+            self.assertEqual(sysclean.docker_images(3, config), sysclean.DockerPlan(skipped="boom"))
 
 
 class WatchTest(TempHome):

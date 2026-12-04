@@ -34,6 +34,29 @@ COREDUMP_CONFIG = Path("/etc/systemd/coredump.conf.d")
 COREDUMPS = Path("/var/lib/systemd/coredump")
 PACMAN_CACHE = Path("/var/cache/pacman/pkg")
 
+LEVELS_HELP = """\
+levels (each level includes the ones below it):
+  1  safe     Regenerable leftovers nobody needs: AUR build folders (yay,
+              paru) and dangling Docker images, both only once they are
+              older than 30 days. Safe to run unattended.
+  2  caches   Download and build caches: uv, npm, pnpm, Gradle, Go, pip,
+              Composer and browser caches, plus "pnpm store prune". Costs a
+              re-download later. Skipped while the owning app is running.
+  3  review   Docker images no container uses, and leftovers you list in
+              local.toml. Asks before each item; without a terminal it
+              removes nothing at this level.
+  4  report   Worktrees, Docker volumes, orphaned packages, games and models.
+              Never removed by this tool; see "sysclean report".
+
+Extra rules and protected images: ~/.config/sysclean/local.toml"""
+
+EXAMPLES_HELP = """\
+examples:
+  sysclean report                    what each level would free, read-only
+  sysclean clean --level 2           preview levels 1 and 2
+  sysclean clean --level 2 --apply   clean levels 1 and 2
+  sysclean worktrees                 which worktrees are safe to remove"""
+
 
 @dataclass(frozen=True)
 class Rule:
@@ -61,6 +84,7 @@ class RulePlan:
     rule: Rule
     items: list[tuple[Path, int]] = field(default_factory=list)
     kept: int = 0
+    kept_size: int = 0
     skipped: str | None = None
 
     @property
@@ -139,6 +163,7 @@ def plan_rule(rule: Rule, base: Path, now: float, running: set[str], busy: dict[
             usage = guard.measure(entry)
             if rule.min_age_days and usage.newest > cutoff:
                 plan.kept += 1
+                plan.kept_size += usage.size
             else:
                 plan.items.append((entry, usage.size))
     except (ToolError, OSError) as error:
@@ -161,24 +186,37 @@ def confirm(question: str) -> bool:
     return input(f"{question} [y/N] ").strip().lower() == "y"
 
 
-def docker_images(level: int, config: Config) -> tuple[list[docker.Image], list[docker.Image], str | None]:
+@dataclass
+class DockerPlan:
+    dangling: list[docker.Image] = field(default_factory=list)  # old enough to remove
+    recent: list[docker.Image] = field(default_factory=list)  # dangling, but kept for now
+    tagged: list[docker.Image] = field(default_factory=list)  # unused tagged images, level 3
+    skipped: str | None = None
+
+
+def docker_images(level: int, config: Config) -> DockerPlan:
     """Dangling and unused tagged images, or why Docker rules are skipped."""
     if not docker.available():
-        return [], [], "Docker is not available"
+        return DockerPlan(skipped="Docker is not available")
     try:
         images = docker.images()
         used = docker.used_image_ids()
     except (ToolError, OSError, ValueError) as error:
-        return [], [], str(error)
+        return DockerPlan(skipped=str(error))
     now = datetime.now().astimezone()
+    unused = docker.candidates(images, used, config.protected_images, tagged=False, now=now, min_age_days=0)
     dangling = docker.candidates(images, used, config.protected_images, tagged=False, now=now, min_age_days=config.age_days)
     tagged = docker.candidates(images, used, config.protected_images, tagged=True, now=now, min_age_days=0) if level >= 3 else []
-    return dangling, tagged, None
+    return DockerPlan(dangling, [image for image in unused if image not in dangling], tagged)
+
+
+def kept_note(count: int, size: int, age_days: int, noun: str) -> str:
+    return f"{count} {noun} newer than {age_days} days kept ({human(size)})"
 
 
 def clean(level: int, apply: bool, config: Config, base: Path) -> dict[str, Any]:
     base = guard.check_base(base)
-    summary: dict[str, Any] = {"planned": 0, "removed": 0, "skipped": [], "failed": []}
+    summary: dict[str, Any] = {"planned": 0, "kept": 0, "removed": 0, "skipped": [], "failed": []}
     start = shutil.disk_usage(base).free
 
     def remove_paths(plan: RulePlan) -> None:
@@ -195,6 +233,9 @@ def clean(level: int, apply: bool, config: Config, base: Path) -> dict[str, Any]
                 summary["skipped"].append(f"{plan.rule.name}: {plan.skipped}")
                 print(f"SKIP    {plan.rule.name}: {plan.skipped}")
             continue
+        if plan.kept:
+            summary["kept"] += plan.kept_size
+            print(f"KEEP    {human(plan.kept_size):>8}  {plan.rule.name}: {kept_note(plan.kept, plan.kept_size, plan.rule.min_age_days, 'folders')}")
         if not plan.items:
             continue
         kept = f" ({plan.kept} recent kept)" if plan.kept else ""
@@ -208,11 +249,15 @@ def clean(level: int, apply: bool, config: Config, base: Path) -> dict[str, Any]
             continue
         remove_paths(plan)
 
-    dangling, tagged, reason = docker_images(level, config)
-    if reason:
-        summary["skipped"].append(f"Docker: {reason}")
-        print(f"SKIP    Docker: {reason}")
-    for image, needs_confirmation in [(item, False) for item in dangling] + [(item, True) for item in tagged]:
+    images = docker_images(level, config)
+    if images.skipped:
+        summary["skipped"].append(f"Docker: {images.skipped}")
+        print(f"SKIP    Docker: {images.skipped}")
+    if images.recent:
+        size = sum(image.size for image in images.recent)
+        summary["kept"] += size
+        print(f"KEEP    {human(size):>8}  Dangling Docker images: {kept_note(len(images.recent), size, config.age_days, 'images')}")
+    for image, needs_confirmation in [(item, False) for item in images.dangling] + [(item, True) for item in images.tagged]:
         summary["planned"] += image.size
         print(f"{'REMOVE ' if apply else 'PREVIEW'} {human(image.size):>8}  Docker image {image.label}")
         if not apply:
@@ -234,8 +279,12 @@ def clean(level: int, apply: bool, config: Config, base: Path) -> dict[str, Any]
     summary["freed"] = max(0, shutil.disk_usage(base).free - start)
     if apply:
         print(f"Freed {human(summary['freed'])}.")
-    else:
+    elif summary["planned"]:
         print(f"Would free up to {human(summary['planned'])}. Nothing changed; use --apply to clean.")
+    else:
+        why = f" {human(summary['kept'])} is newer than {config.age_days} days and kept." if summary["kept"] else ""
+        higher = f" Try --level {level + 1} for more." if level < 3 else ""
+        print(f"Nothing to clean at level {level}.{why}{higher}")
     for failure in summary["failed"]:
         print(f"FAILED  {failure}", file=sys.stderr)
     return summary
@@ -350,7 +399,8 @@ def report_data(config: Config, base: Path) -> dict[str, Any]:
     base = guard.check_base(base)
     usage = shutil.disk_usage(base)
     plans = plan_rules([rule for rule in config.rules if rule.level <= 3], base)
-    dangling, tagged, docker_reason = docker_images(3, config)
+    images = docker_images(3, config)
+    docker_reason = images.skipped
     volumes: list[docker.Volume] | None = None
     if docker_reason is None:
         try:
@@ -372,22 +422,32 @@ def report_data(config: Config, base: Path) -> dict[str, Any]:
         "total": human(usage.total),
         "levels": {
             str(level): [
-                {"name": plan.rule.name, "size": human(plan.size), "bytes": plan.size, "kept": plan.kept, "skipped": plan.skipped}
+                {
+                    "name": plan.rule.name,
+                    "size": human(plan.size),
+                    "bytes": plan.size,
+                    "kept": plan.kept,
+                    "kept_size": human(plan.kept_size),
+                    "min_age_days": plan.rule.min_age_days,
+                    "skipped": plan.skipped,
+                }
                 for plan in plans
-                if plan.rule.level == level and plan.skipped != "missing" and (plan.items or plan.skipped)
+                if plan.rule.level == level and plan.skipped != "missing" and (plan.items or plan.skipped or plan.kept)
             ]
             for level in (1, 2, 3)
         },
         "docker": {
             "unavailable": docker_reason,
-            "dangling": [{"image": image.label, "size": human(image.size)} for image in dangling],
-            "unused_tagged": [{"image": image.label, "size": human(image.size)} for image in tagged],
+            "dangling": [{"image": image.label, "size": human(image.size)} for image in images.dangling],
+            "dangling_recent": [{"image": image.label, "size": human(image.size)} for image in images.recent],
+            "unused_tagged": [{"image": image.label, "size": human(image.size)} for image in images.tagged],
             "unattached_volumes": None if volumes is None else [asdict(volume) for volume in volumes],
         },
         "root_owned": root_owned_status(),
         "orphaned_packages": orphans,
         "worktrees": len(worktrees.discover(roots)),
         "large": info,
+        "age_days": config.age_days,
     }
 
 
@@ -398,14 +458,23 @@ def print_report(data: dict[str, Any]) -> None:
         print(title)
         rows = data["levels"][level]
         for row in rows:
-            state = f"skipped: {row['skipped']}" if row["skipped"] else (f"{row['kept']} recent kept" if row["kept"] else "")
+            state = f"skipped: {row['skipped']}" if row["skipped"] else ""
+            if row["kept"]:
+                state = f"{state}  + {row['kept_size']} kept, {row['kept']} folders newer than {row['min_age_days']} days".strip()
             print(f"  {row['size']:>8}  {row['name']}  {state}".rstrip())
         if level == "1":
             for image in data["docker"]["dangling"]:
                 print(f"  {image['size']:>8}  Docker image {image['image']}")
+            recent = data["docker"].get("dangling_recent") or []
+            if recent:
+                print(f"  {'':>8}  + {len(recent)} dangling Docker images kept until they are {data['age_days']} days old")
         if level == "3":
             for image in data["docker"]["unused_tagged"]:
                 print(f"  {image['size']:>8}  Docker image {image['image']}")
+        if not rows and not (level == "1" and (data["docker"]["dangling"] or data["docker"].get("dangling_recent"))) and not (
+            level == "3" and data["docker"]["unused_tagged"]
+        ):
+            print("  nothing to clean")
         print()
     print("Level 4: report only")
     if data["docker"]["unavailable"]:
@@ -455,23 +524,56 @@ def tree_json(tree: worktrees.Worktree) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="sysclean", description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
+    raw = argparse.RawDescriptionHelpFormatter
+    parser = argparse.ArgumentParser(
+        prog="sysclean", description=__doc__, epilog=f"{LEVELS_HELP}\n\n{EXAMPLES_HELP}", formatter_class=raw
+    )
+    commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
-    report = commands.add_parser("report", help="read-only report of all levels")
-    report.add_argument("--json", action="store_true")
+    report = commands.add_parser(
+        "report",
+        help="read-only report of what each level would free",
+        description="Show what each level would free, what it keeps and why, and items only you can remove. Changes nothing.",
+        epilog=LEVELS_HELP,
+        formatter_class=raw,
+    )
+    report.add_argument("--json", action="store_true", help="print machine-readable JSON")
 
-    cleaner = commands.add_parser("clean", help="preview a cleanup, or apply it with --apply")
-    cleaner.add_argument("--level", type=int, choices=(1, 2, 3), default=1)
-    cleaner.add_argument("--apply", action="store_true", help="actually remove things")
-    cleaner.add_argument("--notify", action="store_true", help="post the result as a notification")
+    cleaner = commands.add_parser(
+        "clean",
+        help="preview a cleanup, or apply it with --apply",
+        description="Preview what a level would remove. Nothing changes without --apply.",
+        epilog=f"{LEVELS_HELP}\n\n{EXAMPLES_HELP}",
+        formatter_class=raw,
+    )
+    cleaner.add_argument(
+        "--level", type=int, choices=(1, 2, 3), default=1, metavar="N", help="1 safe, 2 caches, 3 review (default: 1)"
+    )
+    cleaner.add_argument("--apply", action="store_true", help="actually remove things (default: preview only)")
+    cleaner.add_argument("--notify", action="store_true", help="post the result as a desktop notification")
     cleaner.add_argument("--notify-start", action="store_true", help="also post a notice before starting")
 
-    trees = commands.add_parser("worktrees", help="read-only worktree status")
-    trees.add_argument("--json", action="store_true")
+    trees = commands.add_parser(
+        "worktrees",
+        help="read-only status of every git worktree",
+        description=(
+            "List git worktrees under ~/Work, ~/Projects, ~/Documents and ~/.codex/worktrees with a status: "
+            "safe, unpushed, uncommitted, open-pr, recent-session, env-differs, in-use, unmerged or unknown. "
+            "Removes nothing. Takes a minute or two."
+        ),
+    )
+    trees.add_argument("--json", action="store_true", help="print machine-readable JSON")
 
-    commands.add_parser("volumes", help="read-only summary of unattached Docker volumes")
-    commands.add_parser("watch", help="check free space and notify when low")
+    commands.add_parser(
+        "volumes",
+        help="read-only summary of unattached Docker volumes",
+        description="List Docker volumes no container uses. This tool never removes volumes.",
+    )
+    commands.add_parser(
+        "watch",
+        help="check free space and notify when low",
+        description="Notify once when free space drops below 30G, and again below 10G. Never removes anything.",
+    )
 
     args = parser.parse_args(argv)
     config = load_config()
