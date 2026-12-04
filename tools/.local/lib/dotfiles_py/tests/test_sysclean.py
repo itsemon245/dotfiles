@@ -562,5 +562,31 @@ class CliTest(TempHome):
             self.assertEqual(sysclean.main(["clean", "--apply"]), 1)
 
 
+
+class RootOwnedTest(unittest.TestCase):
+    def test_pacman_keep_count(self) -> None:
+        self.assertTrue(sysclean.pacman_configured("# x\nPACCACHE_ARGS='-k1'\n"))
+        self.assertTrue(sysclean.pacman_configured("PACCACHE_ARGS=-k2\n"))
+        self.assertTrue(sysclean.pacman_configured("PACCACHE_ARGS='-uk0 --keep=1'\n"))
+        self.assertFalse(sysclean.pacman_configured("PACCACHE_ARGS=\n"))
+        self.assertFalse(sysclean.pacman_configured("PACCACHE_ARGS='-k3'\n"))
+        self.assertFalse(sysclean.pacman_configured("# PACCACHE_ARGS='-k1'\n"))
+
+    def test_coredump_needs_a_maxuse_line(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            self.assertFalse(sysclean.coredump_configured(directory))
+            (directory / "size.conf").write_text("[Coredump]\n#MaxUse=1G\n")
+            self.assertFalse(sysclean.coredump_configured(directory))
+            (directory / "size.conf").write_text("[Coredump]\nMaxUse=1G\n")
+            self.assertTrue(sysclean.coredump_configured(directory))
+
+    def test_docker_needs_gc_and_log_limits(self) -> None:
+        good = {"builder": {"gc": {"enabled": True, "defaultKeepStorage": "3GB"}}, "log-opts": {"max-size": "10m"}}
+        self.assertTrue(sysclean.docker_configured(json.dumps(good)))
+        self.assertFalse(sysclean.docker_configured(json.dumps({"mtu": 1280})))
+        self.assertFalse(sysclean.docker_configured("not json"))
+        self.assertFalse(sysclean.docker_configured(""))
+
 if __name__ == "__main__":
     unittest.main()

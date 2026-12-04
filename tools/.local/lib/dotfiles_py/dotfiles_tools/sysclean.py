@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -31,6 +32,8 @@ INFO_PATHS = (
 )
 PACMAN_CONFIG = Path("/etc/conf.d/pacman-contrib")
 COREDUMP_CONFIG = Path("/etc/systemd/coredump.conf.d")
+DOCKER_CONFIG = Path("/etc/docker/daemon.json")
+SYSTEM_INSTALLER = "sudo ~/dotfiles/system/install-system-config --apply"
 COREDUMPS = Path("/var/lib/systemd/coredump")
 PACMAN_CACHE = Path("/var/cache/pacman/pkg")
 
@@ -367,26 +370,43 @@ def _directory_size(path: Path) -> int | None:
         return None
 
 
-def root_owned_status() -> list[dict[str, str]]:
-    """Items only root can clean, and the setting that keeps each one in check."""
-    rows = []
-    pacman_size = _directory_size(PACMAN_CACHE)
+def _read(path: Path) -> str:
     try:
-        configured = "-k2" in PACMAN_CONFIG.read_text(encoding="utf-8")
+        return path.read_text(encoding="utf-8")
     except OSError:
-        configured = False
-    rows.append({
-        "name": "Pacman cache",
-        "size": human(pacman_size) if pacman_size is not None else "unknown",
-        "advice": "ok" if configured else f"set PACCACHE_ARGS='-k2' in {PACMAN_CONFIG}",
-    })
-    dump_size = _directory_size(COREDUMPS)
-    rows.append({
-        "name": "Coredumps",
-        "size": human(dump_size) if dump_size is not None else "unknown",
-        "advice": "ok" if COREDUMP_CONFIG.is_dir() else f"add MaxUse= under {COREDUMP_CONFIG}",
-    })
-    return rows
+        return ""
+
+
+def pacman_configured(text: str) -> bool:
+    """PACCACHE_ARGS keeps at most two versions (paccache.timer then trims weekly)."""
+    match = re.search(r"^PACCACHE_ARGS=['\"]?([^'\"\n]*)", text, flags=re.MULTILINE)
+    return bool(match and re.search(r"(^|\s)(-k\s*|--keep[= ])[0-2]\b", match.group(1)))
+
+
+def coredump_configured(directory: Path) -> bool:
+    files = sorted(directory.glob("*.conf")) if directory.is_dir() else []
+    return any(re.search(r"^MaxUse=\S+", _read(path), flags=re.MULTILINE) for path in files)
+
+
+def docker_configured(text: str) -> bool:
+    try:
+        data = json.loads(text) if text.strip() else {}
+    except ValueError:
+        return False
+    gc = data.get("builder", {}).get("gc", {}) if isinstance(data, dict) else {}
+    return bool(gc.get("enabled") and gc.get("defaultKeepStorage")) and "max-size" in data.get("log-opts", {})
+
+
+def root_owned_status() -> list[dict[str, str]]:
+    """Items only root can clean, and whether the setting that keeps each one in check is in place."""
+    def row(name: str, size: int | None, ok: bool) -> dict[str, str]:
+        return {"name": name, "size": human(size) if size is not None else "unknown", "advice": "ok, trimmed automatically" if ok else f"run {SYSTEM_INSTALLER}"}
+
+    return [
+        row("Pacman cache", _directory_size(PACMAN_CACHE), pacman_configured(_read(PACMAN_CONFIG))),
+        row("Coredumps", _directory_size(COREDUMPS), coredump_configured(COREDUMP_CONFIG)),
+        row("Docker build cache and logs", None, docker_configured(_read(DOCKER_CONFIG))),
+    ]
 
 
 def orphaned_packages() -> list[str] | None:
@@ -486,7 +506,7 @@ def print_report(data: dict[str, Any]) -> None:
     print("  Orphaned packages: " + ("unavailable" if orphans is None else f"{len(orphans)}" + (f" ({', '.join(orphans[:6])})" if orphans else "")))
     for item in data["large"]:
         print(f"  {item['size']:>8}  {item['name']}")
-    print("\nNeeds root (not cleaned by this tool)")
+    print("\nRoot-owned (not cleaned by this tool)")
     for row in data["root_owned"]:
         print(f"  {row['size']:>8}  {row['name']}: {row['advice']}")
 
