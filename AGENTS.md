@@ -142,6 +142,10 @@ Each directory in the root is a stow package that gets symlinked to `~`:
 - **`composer/`** - Composer config.
 - **`obsidian/`** - Obsidian vault configs.
 
+#### System Configuration (not stowed)
+- **`system/`** - Root-owned settings, listed in `.installignore` so Stow skips it.
+  - `install-system-config` - Previews by default; `sudo … --apply` backs up and writes: `PACCACHE_ARGS='-k1'` (`/etc/conf.d/pacman-contrib`), a 1G coredump cap (`etc/systemd/coredump.conf.d/size.conf`), and Docker build-cache GC (3GB) plus 3 x 10M container logs merged into `/etc/docker/daemon.json`. `--root` under `/tmp` is for testing. `sysclean report` shows whether these are applied.
+
 #### Platform-Specific
 - **`mac-wm/`** - macOS window manager configs.
 - **`mac_setup.sh`** & **`mac_install_packages.sh`** - macOS setup.

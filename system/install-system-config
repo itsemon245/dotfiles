@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Apply the system settings that keep root-owned disk usage in check.
+
+Previews by default. With --apply it backs up each changed file next to the
+original (NAME.bak-YYYYmmdd-HHMMSS) and writes the new version atomically.
+
+  pacman cache   PACCACHE_ARGS='-k1' in /etc/conf.d/pacman-contrib
+                 (paccache.timer already runs `paccache -r` weekly)
+  coredumps      MaxUse=1G in /etc/systemd/coredump.conf.d/size.conf
+  docker         build cache GC capped at 3GB and container logs at 3 x 10M,
+                 merged into /etc/docker/daemon.json without touching other keys
+
+Usage:
+  ~/dotfiles/system/install-system-config                   preview
+  sudo ~/dotfiles/system/install-system-config --apply      apply
+
+--root PATH applies the same changes under PATH instead of /, for testing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PACCACHE_ARGS = "'-k1'"
+DOCKER_SETTINGS = {
+    "builder": {"gc": {"enabled": True, "defaultKeepStorage": "3GB"}},
+    "log-driver": "json-file",
+    "log-opts": {"max-size": "10m", "max-file": "3"},
+}
+
+
+def pacman_contrib(current: str | None) -> str:
+    text = current if current is not None else ""
+    line = f"PACCACHE_ARGS={PACCACHE_ARGS}"
+    if re.search(r"^PACCACHE_ARGS=.*$", text, flags=re.MULTILINE):
+        return re.sub(r"^PACCACHE_ARGS=.*$", line, text, count=1, flags=re.MULTILINE)
+    return text + ("" if text.endswith("\n") or not text else "\n") + line + "\n"
+
+
+def coredump(_current: str | None) -> str:
+    return (HERE / "etc/systemd/coredump.conf.d/size.conf").read_text(encoding="utf-8")
+
+
+def merge(base: dict, extra: dict) -> dict:
+    result = dict(base)
+    for key, value in extra.items():
+        result[key] = merge(result[key], value) if isinstance(value, dict) and isinstance(result.get(key), dict) else value
+    return result
+
+
+def docker_daemon(current: str | None) -> str:
+    data = json.loads(current) if current and current.strip() else {}
+    if not isinstance(data, dict):
+        raise SystemExit("daemon.json is not a JSON object; refusing to change it")
+    return json.dumps(merge(data, DOCKER_SETTINGS), indent=2) + "\n"
+
+
+CHANGES = (
+    ("pacman cache", "etc/conf.d/pacman-contrib", pacman_contrib),
+    ("coredumps", "etc/systemd/coredump.conf.d/size.conf", coredump),
+    ("docker", "etc/docker/daemon.json", docker_daemon),
+)
+
+
+def check_root(root: Path, apply: bool) -> Path:
+    root = root.resolve()
+    if root == Path("/"):
+        if apply and os.geteuid() != 0:
+            raise SystemExit("--apply on / needs root: run it with sudo")
+        return root
+    temp = Path(tempfile.gettempdir()).resolve()
+    if not root.is_relative_to(temp) or root == temp:
+        raise SystemExit(f"--root must be / or a folder inside {temp}, not {root}")
+    return root
+
+
+def write(path: Path, content: str, stamp: str) -> Path | None:
+    backup = None
+    mode = 0o644
+    if path.exists():
+        if path.is_symlink() or not path.is_file():
+            raise SystemExit(f"{path} is not a regular file; refusing to change it")
+        mode = path.stat().st_mode & 0o777
+        backup = path.with_name(f"{path.name}.bak-{stamp}")
+        if backup.exists():
+            raise SystemExit(f"{backup} already exists")
+        backup.write_bytes(path.read_bytes())
+        os.chmod(backup, mode)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    with os.fdopen(handle, "w", encoding="utf-8") as stream:
+        stream.write(content)
+    os.chmod(temporary, mode)
+    os.replace(temporary, path)
+    return backup
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--apply", action="store_true", help="write the changes (default: preview)")
+    parser.add_argument("--root", type=Path, default=Path("/"), help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    root = check_root(args.root, args.apply)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    changed = []
+    for name, relative, build in CHANGES:
+        path = root / relative
+        current = path.read_text(encoding="utf-8") if path.exists() else None
+        new = build(current)
+        if new == current:
+            print(f"ok       {name}: {path}")
+            continue
+        changed.append(name)
+        print(f"{'change ' if args.apply else 'would  '}  {name}: {path}")
+        diff = difflib.unified_diff((current or "").splitlines(True), new.splitlines(True), str(path), str(path))
+        sys.stdout.writelines("    " + line for line in diff)
+        if args.apply:
+            backup = write(path, new, stamp)
+            print(f"    written{f', backup {backup}' if backup else ''}")
+    if not changed:
+        print("Nothing to change.")
+    elif not args.apply:
+        print("\nPreview only. Apply with: sudo ~/dotfiles/system/install-system-config --apply")
+    elif "docker" in changed:
+        print("\nDocker reads daemon.json on start. Restart it when a container restart is fine:")
+        print("  sudo systemctl restart docker")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
