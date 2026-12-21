@@ -539,6 +539,39 @@ class OptionTests(FakeServers):
         self.assertEqual(picked(envs=["prod"]), ["acme-corp-backend-01", "acme-corp-backend-02", "shop-backend-01"])
         self.assertEqual(len(picked(everything=True)), 4)
 
+    def test_except_leaves_out_projects_and_servers(self) -> None:
+        config = warpgate_ssh.load_config(warpgate_ssh.default_config_path())
+        servers = warpgate_ssh.resolve(config)
+        everything = warpgate_passwd.select(config, servers, [], [], [], True)
+
+        def kept(*excepts: str) -> list[str]:
+            return [s.target for s in warpgate_passwd.leave_out(config, servers, everything, list(excepts))[0]]
+
+        self.assertEqual(kept("acme"), ["shop-backend-01"])
+        self.assertEqual(kept("acme-prod2", "shop"), ["acme-corp-backend-01", "acme-corp-db-stage"])
+        self.assertEqual(kept("acme-corp-db-*"), ["acme-corp-backend-01", "acme-corp-backend-02", "shop-backend-01"])
+        self.assertEqual(kept("acmecorp-prod*"), ["acme-corp-db-stage", "shop-backend-01"])
+
+    def test_except_refuses_typos_and_values_that_change_nothing(self) -> None:
+        with self.assertRaisesRegex(ToolError, "--except acm: no project or server"):
+            self.passwd(["-u", "alice", "--all", "--except", "acm"], [])
+        with self.assertRaisesRegex(ToolError, "--except shop: matches none of the chosen servers"):
+            self.passwd(["-u", "alice", "-p", "acme", "--except", "shop"], [])
+        with self.assertRaisesRegex(ToolError, "--except leaves no server"):
+            self.passwd(["-u", "alice", "-p", "shop", "--except", "shop-*"], [])
+        self.assertEqual(self.calls, [])
+
+    def test_left_out_servers_are_listed_and_never_contacted(self) -> None:
+        self.add("acme-corp-backend-01", server(password="first-pass-1"))
+        self.add("acme-corp-backend-02", server(password="first-pass-1", host="web2"))
+        code, out = self.passwd(["-u", "alice", "-e", "prod", "--except", "shop", "-x", "acme-prod2"], ["Universal-Pass-2026"] * 2 + ["first-pass-1"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("About to SET THE PASSWORD of user 'alice' on 1 server(s):", out)
+        self.assertIn("Left out by --except (2): acme-prod2, shop-prod1", out)
+        destinations = {argv[argv.index("--") + 1] for argv, _ in self.calls}
+        self.assertEqual(destinations, {"alice:acme-corp-backend-01@gate.example.com"})
+        self.assertNotIn("changes", self.state("acme-corp-backend-02"))
+
     def test_bad_user_names_and_root_are_refused(self) -> None:
         for user in ("root", "-rf", "Alice", "a b", "x;rm"):
             with self.subTest(user=user), self.assertRaises(ToolError):

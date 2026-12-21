@@ -2,10 +2,13 @@
 
 Servers come from the same hosts.toml as the aliases and are picked explicitly: alias or
 target names (globs allowed), --project, --env, or --all. Nothing is picked by default.
+--except leaves out a project key or servers (names or globs) from that pick, e.g. the
+ones already done: --all --except hub --except 'wg-cv-*'.
 
   warpgate-ssh passwd --user mojahid --all --check     only check which current password works where
   warpgate-ssh passwd --user mojahid --all             set one password for mojahid everywhere
   warpgate-ssh passwd --user teammate wg-cv-prod1      reset a teammate's password on one server
+  warpgate-ssh passwd --user mojahid --all --except art --except wg-hub-stage
 
 You always log in as yourself (the Warpgate user in hosts.toml). --user, which is required,
 names the account whose password changes: your own, or a teammate's.
@@ -226,7 +229,7 @@ def select(config: Config, servers: list[Server], patterns: list[str], projects:
             raise ToolError(f"no server has env {env!r} (known: {', '.join(sorted(known_envs)) or 'none'})")
 
     def names(server: Server) -> list[str]:
-        return [server.target, *server.aliases, *(full_alias(alias, config) for alias in server.aliases)]
+        return server_names(config, server)
 
     chosen = servers
     if patterns:
@@ -241,6 +244,31 @@ def select(config: Config, servers: list[Server], patterns: list[str], projects:
     if not chosen:
         raise ToolError("no server matches all of the given filters")
     return chosen
+
+
+def server_names(config: Config, server: Server) -> list[str]:
+    return [server.target, *server.aliases, *(full_alias(alias, config) for alias in server.aliases)]
+
+
+def leave_out(config: Config, servers: list[Server], chosen: list[Server], excepts: list[str]) -> tuple[list[Server], list[Server]]:
+    """Split the chosen servers by --except values: each is a project key or a server name/glob."""
+    project_keys = {project.key for project in config.projects}
+
+    def excluded_by(value: str, server: Server) -> bool:
+        if server.project and server.project.key == value:
+            return True
+        return any(fnmatch.fnmatchcase(name, value) for name in server_names(config, server))
+
+    for value in excepts:
+        if value not in project_keys and not any(excluded_by(value, server) for server in servers):
+            raise ToolError(f"--except {value}: no project or server by that name (see warpgate-ssh --list)")
+        if not any(excluded_by(value, server) for server in chosen):
+            raise ToolError(f"--except {value}: matches none of the chosen servers")
+    excluded = [server for server in chosen if any(excluded_by(value, server) for value in excepts)]
+    kept = [server for server in chosen if server not in excluded]
+    if not kept:
+        raise ToolError("--except leaves no server")
+    return kept, excluded
 
 
 def host_for(config: Config, server: Server) -> Host:
@@ -456,7 +484,7 @@ def yellow(text: str) -> str:
     return text
 
 
-def announce(hosts: list[Host], user: str, check: bool, max_failures: int, ask: Callable[[str], str]) -> bool:
+def announce(hosts: list[Host], user: str, check: bool, max_failures: int, ask: Callable[[str], str], excluded: list[str] | None = None) -> bool:
     """Say plainly what is about to happen and ask, before any password prompt or server contact."""
     if check:
         action = f"CHECK (change nothing) sudo access for changing the password of user {user!r} on {len(hosts)} server(s):"
@@ -465,6 +493,8 @@ def announce(hosts: list[Host], user: str, check: bool, max_failures: int, ask: 
     print(yellow(f"About to {action}"))
     for host in hosts:
         print(yellow(f"  {host.name}  ({host.server.target})"))
+    if excluded:
+        print(yellow(f"Left out by --except ({len(excluded)}): {', '.join(excluded)}"))
     print(yellow(f"Each wrong current password is a failed sudo attempt in the server's log; at most {max_failures} per server."))
     return ask("Go ahead? [y/N] ").strip().lower() in ("y", "yes")
 
@@ -476,6 +506,8 @@ def main(argv: list[str] | None = None, *, run: Runner = run_ssh, ask_secret: Ca
     parser.add_argument("--project", "-p", action="append", default=[], help="every server of this project key (repeatable)")
     parser.add_argument("--env", "-e", action="append", default=[], help="only servers of this env, e.g. prod (repeatable)")
     parser.add_argument("--all", action="store_true", help="every server in hosts.toml")
+    parser.add_argument("--except", "-x", dest="excepts", action="append", default=[], metavar="PROJECT|SERVER",
+                        help="leave out a project key or servers (names or globs) from the pick (repeatable)")
     parser.add_argument("--check", action="store_true", help="only check access and which current password works; change nothing")
     parser.add_argument("--max-failures", type=int, default=2, help="wrong current passwords allowed per server (1-5, default 2)")
     parser.add_argument("--keep-going", action="store_true", help="carry on with the other servers after a failed change")
@@ -494,10 +526,13 @@ def main(argv: list[str] | None = None, *, run: Runner = run_ssh, ask_secret: Ca
         ask_secret = getpass.getpass
 
     config = load_config(expand(args.config) if args.config else default_config_path())
-    chosen = select(config, resolve(config), args.servers, args.project, args.env, args.all)
+    servers = resolve(config)
+    chosen = select(config, servers, args.servers, args.project, args.env, args.all)
+    chosen, excluded = leave_out(config, servers, chosen, args.excepts)
     hosts = [host_for(config, server) for server in chosen]
+    excluded_names = [full_alias(server.aliases[0], config) for server in excluded]
 
-    if not announce(hosts, args.user, args.check, args.max_failures, ask):
+    if not announce(hosts, args.user, args.check, args.max_failures, ask, excluded_names):
         print("Nothing done.")
         return 1
     print()
