@@ -7,9 +7,17 @@ target names (globs allowed), --project, --env, or --all. Nothing is picked by d
   warpgate-ssh passwd --user mojahid --all             set one password for mojahid everywhere
   warpgate-ssh passwd --user teammate wg-cv-prod1      reset a teammate's password on one server
 
+You always log in as yourself (the Warpgate user in hosts.toml). --user, which is required,
+names the account whose password changes: your own, or a teammate's.
+
+Before anything else it prints, in yellow, what it is about to do and asks to go ahead, so
+even servers whose sudo needs no password are never touched without a yes.
+
 How it works, per server, over one `ssh -T` connection to 'gateway-user:target@gateway':
-  1. sudo is unlocked with your login user's current password. You may type several
-     candidates (servers differ); they are tried in order and the server stops after
+  1. sudo is unlocked with your current sudo password. It is asked for once, on the first
+     server that needs it, and reused on the rest. Only when no password you have given
+     works on a server are you asked for that server's one (Enter skips the server). The
+     password that last worked in the same project is tried first. A server stops after
      --max-failures wrong ones (default 2), since each is a failed sudo attempt that the
      server logs and may count toward an account lockout.
   2. The user must exist, be a regular account (uid >= 1000) and not be locked.
@@ -27,6 +35,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import getpass
+import os
 import re
 import shlex
 import subprocess
@@ -41,7 +50,6 @@ from .warpgate_ssh import Config, Server, default_config_path, full_alias, load_
 
 USER_PATTERN = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
 MIN_LENGTH = 12
-MAX_CANDIDATES = 5
 SSH_TIMEOUT = 90
 MARK = "WGPW"
 
@@ -101,7 +109,7 @@ printf '%s\n' "$new" | sudo -n sh -c "$root" wgpw-root "$mode" "$user" "$verify"
 status=$?
 [ "$status" -eq 3 ] && exit 3
 [ "$status" -eq 0 ] || fail root-error "$status"
-[ "$mode" = check ] && say ok "login=$login" "host=$host" "machine=$machine" "uid=$uid" "auth=$auth"
+[ "$mode" = check ] && say ok "login=$login" "user=$user" "host=$host" "machine=$machine" "uid=$uid" "auth=$auth"
 exit 0
 """
 
@@ -163,6 +171,7 @@ REASONS = {
     "unverified": "chpasswd ran but the new entry looks wrong; CHECK THIS SERVER BY HAND",
     "unchanged": "chpasswd ran but the password entry did not change",
     "rolled-back": "sudo did not accept the new password, so the old password was put back",
+    "skipped-by-you": "skipped: no current password given for it",
     "rollback-failed": "sudo did not accept the new password and the old one could NOT be restored; FIX THIS SERVER NOW",
 }
 
@@ -192,6 +201,7 @@ class Host:
     port: int
     identity_file: str
     check: Result | None = None
+    password: str | None = None  # the current password that worked; None when sudo needs none
     skip: str = ""
 
 
@@ -262,28 +272,46 @@ def check_candidate(password: str) -> None:
         raise ToolError("a password cannot contain a line break")
 
 
-def ask_passwords(user: str, ask_secret: Callable[[str], str], *, need_new: bool) -> tuple[list[str], str]:
-    print("Current sudo password(s) of your login user. Servers that differ need each one;")
-    print(f"they are tried in order. Press Enter on an empty prompt when done (max {MAX_CANDIDATES}).")
-    candidates: list[str] = []
-    while len(candidates) < MAX_CANDIDATES:
-        value = ask_secret(f"  current password #{len(candidates) + 1}: ")
-        if not value:
-            break
-        check_candidate(value)
-        if value in candidates:
-            print("  (already given, skipped)")
-            continue
-        candidates.append(value)
-    if not candidates:
-        print("  No current password given: only servers where sudo needs none will work.")
-    if not need_new:
-        return candidates, ""
-    new = ask_secret(f"New password for {user}: ")
-    check_new_password(new, user)
-    if ask_secret(f"New password for {user} again: ") != new:
+def ask_new_password(name: str, ask_secret: Callable[[str], str]) -> str:
+    new = ask_secret(f"New password for {name}: ")
+    check_new_password(new, name)
+    if ask_secret(f"New password for {name} again: ") != new:
         raise ToolError("the two new passwords differ; nothing changed")
-    return candidates, new
+    return new
+
+
+class Passwords:
+    """The current sudo passwords given so far, asked for only when none of them works."""
+
+    def __init__(self, ask_secret: Callable[[str], str]) -> None:
+        self.ask_secret = ask_secret
+        self.known: list[str] = []
+        self.last: str | None = None
+        self.last_in_project: dict[str, str] = {}
+        self.wins: dict[str, int] = {}
+
+    def order(self, project: str) -> list[str]:
+        """The password that last worked in this project first, then the last one anywhere, then the most used."""
+        preferred = [self.last_in_project.get(project), self.last]
+        by_use = sorted(self.known, key=lambda password: -self.wins.get(password, 0))
+        return list(dict.fromkeys([password for password in preferred if password] + by_use))
+
+    def worked(self, password: str, project: str) -> None:
+        self.last = self.last_in_project[project] = password
+        self.wins[password] = self.wins.get(password, 0) + 1
+
+    def ask(self, prompt: str, tried: set[str]) -> str | None:
+        while True:
+            value = self.ask_secret(prompt)
+            if not value:
+                return None
+            check_candidate(value)
+            if value in tried:
+                print("  That one was already tried on this server.")
+                continue
+            if value not in self.known:
+                self.known.append(value)
+            return value
 
 
 # ── Talking to a server ──────────────────────────────────────────────────────
@@ -341,33 +369,66 @@ def talk(run: Runner, host: Host, mode: str, user: str, max_failures: int, candi
 # ── The command ──────────────────────────────────────────────────────────────
 
 
-def status_text(host: Host) -> str:
+def status_text(host: Host, passwords: Passwords) -> str:
     if host.skip:
         return host.skip
     result = host.check
     assert result is not None
     if result.status != "ok":
         return "FAILED: " + result.message()
-    auth = result.info.get("auth", "")
-    return "ready, sudo needs no password" if auth == "nopasswd" else f"ready, current password #{auth} works"
+    if host.password is None:
+        return "ready, sudo needs no password"
+    return f"ready, current password #{passwords.known.index(host.password) + 1} works"
 
 
-def print_table(hosts: list[Host]) -> None:
-    rows = [("SERVER", "TARGET", "LOGIN", "HOSTNAME", "STATUS")]
+def print_table(hosts: list[Host], passwords: Passwords) -> None:
+    rows = [("SERVER", "TARGET", "LOGIN", "ACCOUNT", "HOSTNAME", "STATUS")]
     for host in hosts:
         info = host.check.info if host.check else {}
-        rows.append((host.name, host.server.target, info.get("login", "-"), info.get("host", "-"), status_text(host)))
-    widths = [max(len(row[i]) for row in rows) for i in range(4)]
+        rows.append((host.name, host.server.target, info.get("login", "-"), info.get("user", "-"), info.get("host", "-"), status_text(host, passwords)))
+    widths = [max(len(row[i]) for row in rows) for i in range(5)]
     for row in rows:
-        print("  ".join(cell.ljust(width) for cell, width in zip(row[:4], widths)) + "  " + row[4])
+        print("  ".join(cell.ljust(width) for cell, width in zip(row[:5], widths)) + "  " + row[5])
 
 
-def preflight(run: Runner, hosts: list[Host], user: str, max_failures: int, candidates: list[str], new: str) -> None:
+def check_host(run: Runner, host: Host, user: str, max_failures: int, passwords: Passwords) -> None:
+    """Find a current password that unlocks sudo on this host, asking for one only when none known works."""
+    project = host.server.project.key if host.server.project else ""
+    budget = max_failures
+    tried: set[str] = set()
+    while True:
+        candidates = [password for password in passwords.order(project) if password not in tried]
+        result = talk(run, host, "check", user, budget, candidates, "")
+        host.check = result
+        if result.status == "ok":
+            auth = result.info.get("auth", "")
+            host.password = None if auth == "nopasswd" else candidates[int(auth) - 1]
+            if host.password is not None:
+                passwords.worked(host.password, project)
+            return
+        if result.reason != "wrong-password":
+            return
+        wrong = int(result.args[0]) if result.args and result.args[0].isdigit() else len(candidates)
+        tried.update(candidates[:wrong])
+        budget -= wrong
+        result.args = [str(max_failures - budget)]
+        if budget <= 0:
+            return
+        if tried:
+            prompt = f"  None of your {len(tried)} password(s) worked on {host.name} ({budget} attempt(s) left). Its current sudo password (Enter skips it): "
+        else:
+            prompt = f"  Current sudo password of {host.server.user} (asked once, reused on every server where it works): "
+        if passwords.ask(prompt, tried) is None:
+            host.check = Result("fail", "skipped-by-you")
+            return
+
+
+def preflight(run: Runner, hosts: list[Host], user: str, max_failures: int, passwords: Passwords, new: str) -> None:
     seen: dict[str, str] = {}
     for index, host in enumerate(hosts, 1):
         print(f"[{index}/{len(hosts)}] checking {host.name} ...", file=sys.stderr)
-        host.check = talk(run, host, "check", user, max_failures, candidates, "")
-        if host.check.status != "ok":
+        check_host(run, host, user, max_failures, passwords)
+        if not host.check or host.check.status != "ok":
             continue
         info = host.check.info
         machine = info.get("machine", "unknown")
@@ -375,15 +436,33 @@ def preflight(run: Runner, hosts: list[Host], user: str, max_failures: int, cand
             host.skip = f"skipped: same machine as {seen[machine]}"
             continue
         seen[machine] = host.name
-        auth = info.get("auth", "")
-        if new and info.get("login") == user and auth.isdigit() and candidates[int(auth) - 1] == new:
+        if new and info.get("user") == info.get("login") and host.password == new:
             host.skip = "already set: the new password is the current one"
+
+
+def yellow(text: str) -> str:
+    if sys.stdout.isatty() and "NO_COLOR" not in os.environ:
+        return f"\033[1;33m{text}\033[0m"
+    return text
+
+
+def announce(hosts: list[Host], user: str, check: bool, max_failures: int, ask: Callable[[str], str]) -> bool:
+    """Say plainly what is about to happen and ask, before any password prompt or server contact."""
+    if check:
+        action = f"CHECK (change nothing) sudo access for changing the password of user {user!r} on {len(hosts)} server(s):"
+    else:
+        action = f"SET THE PASSWORD of user {user!r} on {len(hosts)} server(s):"
+    print(yellow(f"About to {action}"))
+    for host in hosts:
+        print(yellow(f"  {host.name}  ({host.server.target})"))
+    print(yellow(f"Each wrong current password is a failed sudo attempt in the server's log; at most {max_failures} per server."))
+    return ask("Go ahead? [y/N] ").strip().lower() in ("y", "yes")
 
 
 def main(argv: list[str] | None = None, *, run: Runner = run_ssh, ask_secret: Callable[[str], str] | None = None, ask: Callable[[str], str] = input) -> int:
     parser = argparse.ArgumentParser(prog="warpgate-ssh passwd", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("servers", nargs="*", metavar="SERVER", help="alias or target name; globs like 'wg-cv-*' work")
-    parser.add_argument("--user", "-u", required=True, help="whose password to set (your own login user, or a teammate's)")
+    parser.add_argument("--user", "-u", required=True, help="the account whose password changes (yours or a teammate's); you always log in as yourself")
     parser.add_argument("--project", "-p", action="append", default=[], help="every server of this project key (repeatable)")
     parser.add_argument("--env", "-e", action="append", default=[], help="only servers of this env, e.g. prod (repeatable)")
     parser.add_argument("--all", action="store_true", help="every server in hosts.toml")
@@ -408,14 +487,16 @@ def main(argv: list[str] | None = None, *, run: Runner = run_ssh, ask_secret: Ca
     chosen = select(config, resolve(config), args.servers, args.project, args.env, args.all)
     hosts = [host_for(config, server) for server in chosen]
 
-    print(f"{'Checking' if args.check else 'Setting the password of'} {args.user!r} on {len(hosts)} server(s): {', '.join(h.name for h in hosts)}")
-    print(f"Each wrong current password is a failed sudo attempt in the server's log; at most {args.max_failures} per server.\n")
-    candidates, new = ask_passwords(args.user, ask_secret, need_new=not args.check)
+    if not announce(hosts, args.user, args.check, args.max_failures, ask):
+        print("Nothing done.")
+        return 1
     print()
+    new = "" if args.check else ask_new_password(args.user, ask_secret)
+    passwords = Passwords(ask_secret)
 
-    preflight(run, hosts, args.user, args.max_failures, candidates, new)
+    preflight(run, hosts, args.user, args.max_failures, passwords, new)
     print()
-    print_table(hosts)
+    print_table(hosts, passwords)
     ready = [h for h in hosts if not h.skip and h.check and h.check.status == "ok"]
     problems = [h for h in hosts if h.check and h.check.status != "ok"]
     if args.check:
@@ -424,16 +505,16 @@ def main(argv: list[str] | None = None, *, run: Runner = run_ssh, ask_secret: Ca
         print("\nNothing to change.")
         return 1 if problems else 0
 
-    print(f"\nReady to set the password of {args.user!r} on {len(ready)} server(s)" + (f"; {len(problems)} failed the check and will be left alone." if problems else "."))
-    if ask(f"Type the user name ({args.user}) to go ahead: ").strip() != args.user:
+    print()
+    print(yellow(f"Ready to set the password of {args.user!r} on {len(ready)} server(s)" + (f"; {len(problems)} failed the check and will be left alone." if problems else ".")))
+    if ask(f"Type the user name ({args.user}) to change it: ").strip() != args.user:
         print("Nothing changed.")
         return 1
 
     failed: list[Host] = []
     changed: list[Host] = []
     for index, host in enumerate(ready, 1):
-        auth = host.check.info.get("auth", "") if host.check else ""
-        current = [candidates[int(auth) - 1]] if auth.isdigit() else []
+        current = [host.password] if host.password is not None else []
         result = talk(run, host, "change", args.user, 1, current, new)
         if result.status == "done":
             how = "checked with sudo" if result.info.get("verified") == "sudo" else "password entry updated"
