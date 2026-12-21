@@ -78,7 +78,7 @@ done
 IFS= read -r new || fail input
 login=$(id -un) || fail id
 host=$(uname -n)
-machine=$(cat /etc/machine-id 2>/dev/null) || machine=unknown
+boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || boot=unknown
 uid=$(id -u "$user" 2>/dev/null) || fail no-such-user
 case $uid in ''|*[!0-9]*) fail no-such-user ;; esac
 [ "$uid" -ge 1000 ] && [ "$uid" -ne 65534 ] || fail system-user "$uid"
@@ -109,7 +109,7 @@ printf '%s\n' "$new" | sudo -n sh -c "$root" wgpw-root "$mode" "$user" "$verify"
 status=$?
 [ "$status" -eq 3 ] && exit 3
 [ "$status" -eq 0 ] || fail root-error "$status"
-[ "$mode" = check ] && say ok "login=$login" "user=$user" "host=$host" "machine=$machine" "uid=$uid" "auth=$auth"
+[ "$mode" = check ] && say ok "login=$login" "user=$user" "host=$host" "boot=$boot" "uid=$uid" "auth=$auth"
 exit 0
 """
 
@@ -439,7 +439,9 @@ def preflight(run: Runner, hosts: list[Host], user: str, max_failures: int, pass
         if not host.check or host.check.status != "ok":
             continue
         info = host.check.info
-        machine = info.get("machine", "unknown")
+        # The boot id is unique per running machine; /etc/machine-id is not (VMs cloned from one
+        # template share it). Two targets that reach the same VM report the same boot id.
+        machine = info.get("boot", "") or "unknown"
         if machine != "unknown" and machine in seen:
             host.skip = f"skipped: same machine as {seen[machine]}"
             continue

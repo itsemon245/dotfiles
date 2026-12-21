@@ -147,7 +147,7 @@ def server(login: str = "alice", password: str = "old-alice-1", host: str = "web
     state = {
         "login": login,
         "host": host,
-        "machine": host + "-machine-id",
+        "boot": host + "-boot-id",
         "users": {login: 1000, "bob": 1001, "daemon": 2, "locked": 1002},
         "shadow": {login: f"$fake$aa${password}", "bob": "$fake$bb$bob-old-pass", "daemon": "*", "locked": "!$fake$cc$x"},
     }
@@ -191,7 +191,7 @@ class FakeServers(unittest.TestCase):
     def add(self, target: str, state: dict) -> None:
         directory = self.base / "servers" / target
         directory.mkdir(parents=True)
-        (directory / "machine-id").write_text(state.pop("machine") + "\n")
+        (directory / "boot_id").write_text(state.pop("boot") + "\n")
         (directory / "state.json").write_text(json.dumps(state))
         self.servers[f"alice:{target}@gate.example.com"] = directory
 
@@ -208,8 +208,8 @@ class FakeServers(unittest.TestCase):
         state = json.loads((directory / "state.json").read_text())
         state["cache"] = None  # sudo's login cache belongs to one ssh session
         (directory / "state.json").write_text(json.dumps(state))
-        self.assertEqual(remote.count("/etc/machine-id"), 1)
-        remote = remote.replace("/etc/machine-id", str(directory / "machine-id"))
+        self.assertEqual(remote.count("/proc/sys/kernel/random/boot_id"), 1)
+        remote = remote.replace("/proc/sys/kernel/random/boot_id", str(directory / "boot_id"))
         env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(directory), "LANG": "C"}
         return subprocess.run(["bash", "-c", remote], input=stdin, capture_output=True, text=True, env=env, timeout=60)
 
@@ -456,9 +456,20 @@ class ChangeTests(FakeServers):
         self.assertIn("requires a terminal", out)
         self.assertEqual(self.state("acme-corp-backend-01").get("failures", 0), 0)
 
+    def test_vms_cloned_from_one_template_are_not_taken_for_one_machine(self) -> None:
+        """Clones share /etc/machine-id; only the boot id tells them apart. The script must not use machine-id."""
+        self.assertNotIn("machine-id", warpgate_passwd.LOGIN_SCRIPT + warpgate_passwd.ROOT_SCRIPT)
+        self.add("acme-corp-backend-01", server(password=FIRST))
+        self.add("acme-corp-backend-02", server(password=FIRST, host="web2"))
+        self.add("shop-backend-01", server(password=FIRST, host="shop1"))
+        code, out = self.passwd(["-u", "alice", "-e", "prod"], [NEW, NEW, FIRST])
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("same machine", out)
+        self.assertEqual(out.count("changed (checked with sudo)"), 3)
+
     def test_two_targets_on_one_machine_change_once(self) -> None:
         self.add("acme-corp-backend-01", server(password=FIRST))
-        self.add("acme-corp-backend-02", server(password=FIRST, machine="web1-machine-id"))
+        self.add("acme-corp-backend-02", server(password=FIRST, boot="web1-boot-id"))
         code, out = self.passwd(["-u", "alice", "acme-corp-backend-0[12]"], [NEW, NEW, FIRST])
         self.assertEqual(code, 0, out)
         self.assertIn("skipped: same machine as acme-prod1", out)
