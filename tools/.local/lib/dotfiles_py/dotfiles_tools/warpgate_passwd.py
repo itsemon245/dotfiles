@@ -300,6 +300,12 @@ class Passwords:
         self.last = self.last_in_project[project] = password
         self.wins[password] = self.wins.get(password, 0) + 1
 
+    def forget_unproven(self, failed: list[str]) -> bool:
+        """Drop passwords that just failed and never worked anywhere (typos), so other servers don't spend guesses on them."""
+        dropped = [password for password in failed if not self.wins.get(password)]
+        self.known = [password for password in self.known if password not in dropped]
+        return bool(dropped)
+
     def ask(self, prompt: str, tried: set[str]) -> str | None:
         while True:
             value = self.ask_secret(prompt)
@@ -410,6 +416,8 @@ def check_host(run: Runner, host: Host, user: str, max_failures: int, passwords:
             return
         wrong = int(result.args[0]) if result.args and result.args[0].isdigit() else len(candidates)
         tried.update(candidates[:wrong])
+        if passwords.forget_unproven(candidates[:wrong]):
+            print("  That password did not work here; it won't be tried on other servers.")
         budget -= wrong
         result.args = [str(max_failures - budget)]
         if budget <= 0:

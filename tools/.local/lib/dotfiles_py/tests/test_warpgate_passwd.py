@@ -335,7 +335,8 @@ class ChangeTests(FakeServers):
     def test_stops_after_max_failures_wrong_passwords(self) -> None:
         self.add("acme-corp-backend-01", server(password=THIRD))
         self.add("acme-corp-backend-02", server(password=FIRST, host="web2"))
-        code, out = self.passwd(["-u", "alice", *PROD_ACME], [NEW, NEW, FIRST, SECOND])
+        # FIRST and SECOND both fail on acme-prod1, so they are dropped and acme-prod2 asks again
+        code, out = self.passwd(["-u", "alice", *PROD_ACME], [NEW, NEW, FIRST, SECOND, FIRST])
         self.assertEqual(code, 1)
         self.assertIn("none of the current passwords worked (2 wrong attempt(s)", out)
         self.assertEqual(self.state("acme-corp-backend-01")["failures"], 2)
@@ -351,6 +352,34 @@ class ChangeTests(FakeServers):
         result = warpgate_passwd.talk(self.run_remote, host, "check", "alice", 2, [FIRST, SECOND, THIRD], "")
         self.assertEqual((result.reason, result.args), ("wrong-password", ["2"]))
         self.assertEqual(self.state("acme-corp-backend-01")["failures"], 2)
+
+    def test_a_mistyped_password_is_not_tried_on_other_servers(self) -> None:
+        self.add("acme-corp-backend-01", server(password=FIRST))
+        self.add("acme-corp-backend-02", server(password=SECOND, host="web2"))
+        self.add("shop-backend-01", server(password=SECOND, host="shop1"))
+        code, out = self.passwd(["-u", "alice", "-e", "prod", "--check"], [FIRST, "typo-pass-2", SECOND])
+        self.assertEqual(code, 1)
+        self.assertIn("none of the current passwords worked (2 wrong attempt(s)", out)  # acme-02: FIRST, then the typo
+        self.assertIn("won't be tried on other servers", out)
+        self.assertEqual(self.state("shop-backend-01")["failures"], 1)  # FIRST only, never the typo
+        self.assertIn("ready, current password #2 works", out)
+
+    def test_after_a_typo_it_asks_again_while_attempts_are_left(self) -> None:
+        self.add("acme-corp-backend-01", server(password=FIRST))
+        self.add("acme-corp-backend-02", server(password=SECOND, host="web2"))
+        code, out = self.passwd(["-u", "alice", *PROD_ACME, "--max-failures", "3"], [NEW, NEW, FIRST, "typo-pass-2", SECOND])
+        self.assertEqual(code, 0, out)
+        self.assertIn("None of your 2 password(s) worked on acme-prod2 (1 attempt(s) left)", self.secret_prompts[-1])
+        self.assertEqual(self.state("acme-corp-backend-02")["failures"], 2)
+        self.assertTrue(self.state("acme-corp-backend-02")["shadow"]["alice"].endswith("$" + NEW))
+
+    def test_two_password_sets_need_no_extra_prompts_once_both_are_known(self) -> None:
+        self.add("acme-corp-backend-01", server(password=FIRST))
+        self.add("acme-corp-backend-02", server(password=SECOND, host="web2"))
+        self.add("acme-corp-db-stage", server(password=FIRST, host="db1"))
+        code, out = self.passwd(["-u", "alice", "-p", "acme", "--check"], [FIRST, SECOND])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.secret_prompts), 2)  # FIRST once, SECOND once; the third server asks nothing
 
     def test_enter_skips_a_server(self) -> None:
         self.add("acme-corp-backend-01", server(password=FIRST))
