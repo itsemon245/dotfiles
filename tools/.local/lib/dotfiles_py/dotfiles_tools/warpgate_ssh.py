@@ -18,6 +18,8 @@ Commands:
   warpgate-ssh --check      exit 1 if the generated file is out of date
   warpgate-ssh add          read pasted `ssh ... 'user:target@gate...'` lines (or bare
                             target names) from stdin, add new ones to the TOML, then generate
+  warpgate-ssh passwd       set a user's password on chosen servers (see
+                            `warpgate-ssh passwd --help`)
 """
 
 from __future__ import annotations
@@ -588,8 +590,13 @@ def print_list(config: Config, servers: list[Server]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["passwd"]:
+        from .warpgate_passwd import main as passwd_main
+
+        return passwd_main(argv[1:])
     parser = argparse.ArgumentParser(prog="warpgate-ssh", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", nargs="?", choices=["add"], help="add targets read from stdin, then generate")
+    parser.add_argument("command", nargs="?", choices=["add", "passwd"], help="add: add targets read from stdin, then generate; passwd: set a password on servers")
     parser.add_argument("--config", type=Path, default=None, help="TOML to read (default: ~/.ssh/warpgate/hosts.toml)")
     parser.add_argument("--output", type=Path, default=None, help="file to write (default: ~/.ssh/warpgate/hosts.conf)")
     parser.add_argument("--ssh-config", type=Path, default=None, help="checked for alias clashes (default: ~/.ssh/config)")
