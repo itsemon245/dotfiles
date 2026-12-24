@@ -73,3 +73,5 @@
 [credential "https://gist.github.com"]
 	helper = 
 	helper = !/usr/bin/gh auth git-credential
+[url "git@github-laravel-account-guard:strontiumcorp/laravel-account-guard.git"]
+	insteadOf = git@github.com:strontiumcorp/laravel-account-guard.git
