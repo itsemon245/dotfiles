@@ -27,7 +27,7 @@ class Startup:
         self.openrgb_script = Path(os.environ.get("OPENRGB_SCRIPT", str(home() / ".config/OpenRGB/scripts/wallust-colors.sh"))).expanduser()
         self.polkit_agent = Path(os.environ.get("POLKIT_AGENT", "/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1"))
         self.openwhispr_bin = Path(os.environ.get("OPENWHISPR_BIN", "/opt/openwhispr/open-whispr"))
-        self.hubstaff_bin = Path(os.environ.get("HUBSTAFF_BIN", str(home() / "Hubstaff" / "HubstaffClient.bin.x86_64"))).expanduser()
+        self.gauzy_desktop = Path(__file__).resolve().parents[3] / "bin" / "gauzy-desktop"
         self.ibus_wayland_panel = Path(os.environ.get("IBUS_WAYLAND_PANEL", "/usr/lib/ibus/ibus-ui-gtk3"))
 
     def setup_log(self) -> None:
@@ -164,20 +164,49 @@ class Startup:
         timeout: float = 6,
         interval: float = 0.25,
         ready: list[str] | None = None,
+        skip_title: str = "",
     ) -> None:
         """Move a window once it appears. With `ready`, only after that command exits 0,
-        so a sign-in or update dialog is never hidden on a special workspace."""
+        so a sign-in or update dialog is never hidden on a special workspace.
+
+        Selectors are `class:REGEX` or `title:REGEX`, matched against `hyprctl clients`;
+        titles matching `skip_title` (splash screens) are ignored. A move only counts once
+        the window is seen on `workspace`: `hyprctl eval` says ok even when nothing matched."""
         if not self.have("hyprctl", f"{label} window move"):
             return
         code = r"""
 import json
+import re
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-label, workspace, delay, timeout, interval, log_file, ready_json, *selectors = sys.argv[1:]
+label, workspace, delay, timeout, interval, log_file, ready_json, skip_title, *selectors = sys.argv[1:]
 ready = json.loads(ready_json)
+skip = re.compile(skip_title) if skip_title else None
+rules = [(s.split(":", 1)[0], re.compile(s.split(":", 1)[1])) for s in selectors]
+
+
+def log(line):
+    with Path(log_file).open("a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+
+
+def clients():
+    try:
+        out = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=5).stdout
+        return json.loads(out or "[]")
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return []
+
+
+def matches(client):
+    if skip and skip.search(client.get("title", "")):
+        return False
+    return any(rule.search(client.get(key, "")) for key, rule in rules)
+
+
 time.sleep(float(delay))
 deadline = time.monotonic() + float(timeout)
 while time.monotonic() <= deadline:
@@ -189,23 +218,22 @@ while time.monotonic() <= deadline:
         if not is_ready:
             time.sleep(max(float(interval), 2.0))
             continue
-    for selector in selectors:
-        with Path(log_file).open("ab") as handle:
-            code = (
-                "hl.dispatch(hl.dsp.window.move({ "
-                f"workspace = {json.dumps(workspace)}, follow = false, window = {json.dumps(selector)} "
-                "}))"
-            )
-            command = ["hyprctl", "eval", code]
-            result = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT)
-        if result.returncode == 0:
-            with Path(log_file).open("a", encoding="utf-8") as handle:
-                handle.write(f"Moved {label} window to {workspace}.\n")
-            sys.exit(0)
+    found = [c for c in clients() if matches(c)]
+    pending = [c for c in found if c.get("workspace", {}).get("name") != workspace]
+    for client in pending:
+        window = "address:" + client["address"]
+        code = (
+            "hl.dispatch(hl.dsp.window.move({ "
+            f"workspace = {json.dumps(workspace)}, follow = false, window = {json.dumps(window)} "
+            "}))"
+        )
+        subprocess.run(["hyprctl", "eval", code], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if found and not pending:
+        log(f"Moved {label} window to {workspace}.")
+        sys.exit(0)
     time.sleep(float(interval))
-with Path(log_file).open("a", encoding="utf-8") as handle:
-    reason = "not ready (left visible)" if ready else "window not found"
-    handle.write(f"Did not move {label} window: {reason}.\n")
+reason = "not ready (left visible)" if ready else "no window appeared (started hidden?)"
+log(f"Did not move {label} window: {reason}.")
 """
         command = [
             sys.executable,
@@ -218,6 +246,7 @@ with Path(log_file).open("a", encoding="utf-8") as handle:
             str(interval),
             str(self.log_file),
             json.dumps(ready),
+            skip_title,
             *selectors,
         ]
         process.background(command, dry_run=self.dry_run)
@@ -238,38 +267,40 @@ with Path(log_file).open("a", encoding="utf-8") as handle:
         self.start_ibus()
         self.sync_openrgb_theme()
         self.spawn("Slack", "slack", ["slack", "-u"])
-        self.spawn("Discord", "Discord", ["discord"])
+        # Both start in the tray. If a window shows up anyway (tray disabled in the
+        # app's settings), it is parked; Discord's updater splash is not the main window.
+        self.spawn("Discord", "Discord", ["discord", "--start-minimized"])
         self.move_window_later(
             "Discord",
             "special:magic",
-            0.8,
-            [
-                "class:^(discord|Discord|discordcanary|discordptb)$",
-                "title:^(Discord)$",
-            ],
+            1,
+            ["class:^(discord|discordcanary|discordptb)$"],
+            timeout=45,
+            skip_title="(?i)updater",
         )
-        self.spawn("LocalSend", "localsend", ["localsend"])
+        self.spawn("LocalSend", "localsend", ["localsend", "--hidden"])
         self.move_window_later(
             "LocalSend",
             "special:magic",
-            0.8,
-            [
-                "class:^(localsend|LocalSend|localsend_app)$",
-                "title:^(LocalSend)$",
-            ],
+            1,
+            ["class:^(org\\.localsend\\.localsend_app|localsend_app|localsend)$"],
+            timeout=20,
         )
         self.spawn_path("OpenWhispr", self.openwhispr_bin, "--no-sandbox")
-        # Hubstaff has no start-minimized flag; park its window like Discord. The tray
-        # icon and the Waybar timer (hubstaff-waybar) stay available.
-        self.spawn_path("Hubstaff", self.hubstaff_bin)
+        # The Gauzy Timer App runs through gauzy-desktop, which patches its screenshot bug
+        # (and builds the patched copy first after an update, which takes a while). It has
+        # no start-minimized flag; park its timer window like Discord. The tray icon, the
+        # always-on widget (untitled, so skipped) and the Waybar timer stay available.
+        self.spawn_path("Gauzy", self.gauzy_desktop, "start")
         self.move_window_later(
-            "Hubstaff",
+            "Gauzy",
             "special:magic",
-            2,
-            ["class:^(Netsoft-com\\.netsoft\\.hubstaff)$", "title:^(Hubstaff)$"],
-            timeout=60,
-            # Signed out, its only window is the sign-in/update dialog: keep that visible.
-            ready=[str(self.hubstaff_bin.with_name("HubstaffCLI.bin.x86_64")), "status"],
+            3,
+            ["class:^(gauzy-desktop-timer)$"],
+            timeout=180,
+            skip_title="^$",
+            # Signed out, its only window is the sign-in screen: keep that visible.
+            ready=[str(self.gauzy_desktop), "signed-in"],
         )
         return 0
 
