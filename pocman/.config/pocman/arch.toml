@@ -141,6 +141,9 @@ brightnessctl
 [desktop:yay]
 claude-code
 claude-desktop
+snapd
+antigravity
+antigravity-cli
 netbird
 netbird-ui-bin
 google-chrome
