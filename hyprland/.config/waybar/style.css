@@ -1,7 +1,7 @@
 @import "colors.css";
-/* Hubstaff timer on light wallpapers: solid green/amber chips. Comment out the next
+/* Gauzy timer on light wallpapers: solid green/amber chips. Comment out the next
    line for the subtle style (@foreground text with a coloured outline). */
-@import "hubstaff-chip.css";
+@import "gauzy-chip.css";
 
 * {
   font-family: "CaskaydiaCove Nerd Font";
@@ -55,7 +55,7 @@
 #pulseaudio,
 #custom-lock,
 #custom-power,
-#custom-hubstaff,
+#custom-gauzy,
 #custom-netspeed,
 #custom-memory,
 #network,
@@ -166,7 +166,7 @@ tooltip label {
     color: @foreground; /* Text color */
 }
 
-#custom-hubstaff {
+#custom-gauzy {
   /* First in modules-right. Waybar puts no gap between modules and the memory pill
      only has a right margin, so this pill brings the gap on its right. */
   margin-right: .5rem;
@@ -178,12 +178,12 @@ tooltip label {
 /* The module adds bg-dark or bg-light from what shows behind the bar
    (tools: dotfiles_tools/bar_tone.py). On dark backdrops the green/amber text
    carries the state. */
-#custom-hubstaff.tracking {
+#custom-gauzy.tracking {
   color: #8fd694;
   border-color: alpha(#8fd694, 0.5);
 }
 
-#custom-hubstaff.stopped {
+#custom-gauzy.stopped {
   color: #f5c542;
   border-color: alpha(#f5c542, 0.6);
   background-color: alpha(#f5c542, 0.12);
@@ -191,19 +191,28 @@ tooltip label {
 
 /* Light backdrops wash out green/amber text, so the text uses @foreground like
    every other module and a coloured outline carries the state. */
-#custom-hubstaff.bg-light {
+#custom-gauzy.bg-light {
   color: @foreground;
 }
 
-#custom-hubstaff.bg-light.tracking {
+#custom-gauzy.bg-light.tracking {
   border: 1.5px solid #3f9c5e;
 }
 
-#custom-hubstaff.bg-light.stopped {
+#custom-gauzy.bg-light.stopped {
   border: 1.5px solid #d9a514;
   background-color: alpha(#f5c542, 0.25);
 }
 
-#custom-hubstaff:hover {
+/* Gauzy and its server disagree about the timer (a start that never reached the
+   server), or the server cannot be asked: the tooltip says what to do. */
+#custom-gauzy.stuck,
+#custom-gauzy.error {
+  color: #ff8a65;
+  border: 1.5px solid #ff8a65;
+  background-color: alpha(#ff8a65, 0.15);
+}
+
+#custom-gauzy:hover {
   background-color: @primary-30;
 }

@@ -9,7 +9,7 @@
     "custom/music"
   ],
   "modules-right": [
-    "custom/hubstaff",
+    "custom/gauzy",
     "group/stats",
     "group/connections",
     "pulseaudio",
