@@ -21,4 +21,7 @@ _darcs
 ^/LICENSE.*
 ^/COPYING
 
-*.log
+\.log$
+__pycache__
+\.pyc$
+\.ruff_cache

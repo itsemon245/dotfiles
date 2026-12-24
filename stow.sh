@@ -14,6 +14,7 @@ DRY_RUN=false
 ADOPT=false
 PACKAGES=()
 EXCEPT_PACKAGES=()
+NO_FOLDING_PACKAGES=(tools)
 
 if [[ -f "$REPO_ROOT/colors.sh" ]]; then
     # shellcheck source=/dev/null
@@ -103,7 +104,18 @@ list_packages() {
 }
 
 stow_args() {
-    local args=(--dir="$REPO_ROOT" --target="$TARGET_DIR")
+    local package="$1"
+    local args=(
+        --dir="$REPO_ROOT"
+        --target="$TARGET_DIR"
+        --ignore='__pycache__'
+        --ignore='\.pyc$'
+        --ignore='\.ruff_cache'
+    )
+
+    if contains_item "$package" "${NO_FOLDING_PACKAGES[@]}"; then
+        args=(--no-folding "${args[@]}")
+    fi
 
     if [[ "$DRY_RUN" == true ]]; then
         args=(-n -v "${args[@]}")
@@ -238,7 +250,7 @@ run_stow() {
 
     while IFS= read -r -d '' arg; do
         args+=("$arg")
-    done < <(stow_args)
+    done < <(stow_args "$package")
 
     stow "${args[@]}" "$package"
 }
@@ -254,8 +266,20 @@ stow_package() {
         return $?
     fi
 
+    local dry_args=(
+        --dir="$REPO_ROOT"
+        --target="$TARGET_DIR"
+        --ignore='__pycache__'
+        --ignore='\.pyc$'
+        --ignore='\.ruff_cache'
+        -n -v
+    )
+    if contains_item "$package" "${NO_FOLDING_PACKAGES[@]}"; then
+        dry_args=(--no-folding "${dry_args[@]}")
+    fi
+
     while true; do
-        output="$(stow --dir="$REPO_ROOT" --target="$TARGET_DIR" -n -v "$package" 2>&1)"
+        output="$(stow "${dry_args[@]}" "$package" 2>&1)"
         status=$?
 
         if ((status == 0)); then
