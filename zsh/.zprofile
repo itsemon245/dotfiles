@@ -7,3 +7,7 @@
 typeset -U path PATH
 path=("$HOME/.local/bin" $path)
 export PATH
+
+
+# Added by Antigravity CLI installer
+export PATH="/home/emon/.local/bin:$PATH"
