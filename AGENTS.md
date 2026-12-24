@@ -115,7 +115,6 @@ Each directory in the root is a stow package that gets symlinked to `~`:
 
 - **`others/`** - Miscellaneous configurations.
   - `.config/git/` - Git global config.
-  - `.config/containers/` - Container policies.
   - `env/` - Development environment files.
 
 - **`fonts/`** - Font configurations.
