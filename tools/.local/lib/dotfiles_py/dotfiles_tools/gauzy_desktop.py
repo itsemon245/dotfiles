@@ -34,7 +34,7 @@ from pathlib import Path
 
 from . import notify, process
 from .cli import ToolError
-from .paths import home, xdg_config_home, xdg_data_home
+from .paths import home, xdg_config_home, xdg_data_home, xdg_state_home
 
 # The wait inside grabFrame, and its same-length replacement.
 NEEDLE = b"yield new Promise(r => requestAnimationFrame(r));"
@@ -69,6 +69,10 @@ def data_dir() -> Path:
 
 def config_dir() -> Path:
     return xdg_config_home() / APP
+
+
+def state_dir() -> Path:
+    return xdg_state_home() / APP
 
 
 def version_of(path: Path) -> tuple[int, ...] | None:
@@ -295,8 +299,11 @@ def show_window(window: dict) -> None:
 
 def launch(build_dir: Path, *args: str) -> None:
     # Output is discarded, never logged: Gauzy prints its session token to stdout.
-    # It writes its own logs to ~/.config/gauzy-desktop-timer/logs/.
-    process.background([build_dir / "AppRun", "--no-sandbox", *args])
+    # It writes its own logs to ~/.config/gauzy-desktop-timer/logs/, and TypeORM
+    # writes ormlogs.log into cwd, so pin cwd under XDG state.
+    cwd = state_dir()
+    cwd.mkdir(parents=True, exist_ok=True)
+    process.background([build_dir / "AppRun", "--no-sandbox", *args], cwd=cwd)
 
 
 def warn_unpatched(program: str) -> None:

@@ -88,6 +88,7 @@ def background(
     *,
     dry_run: bool = False,
     env: dict[str, str] | None = None,
+    cwd: str | Path | None = None,
     log_file: str | Path | None = None,
 ) -> subprocess.Popen | None:
     if dry_run:
@@ -106,6 +107,7 @@ def background(
     return subprocess.Popen(
         [str(part) for part in command],
         env=env,
+        cwd=cwd,
         stdout=stdout,
         stderr=stderr,
         start_new_session=True,

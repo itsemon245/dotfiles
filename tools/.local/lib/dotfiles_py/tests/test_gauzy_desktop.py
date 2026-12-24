@@ -36,7 +36,12 @@ class GauzyDesktopTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
-        env = {"HOME": str(self.home), "XDG_DATA_HOME": str(self.home / "data"), "XDG_CONFIG_HOME": str(self.home / "config")}
+        env = {
+            "HOME": str(self.home),
+            "XDG_DATA_HOME": str(self.home / "data"),
+            "XDG_CONFIG_HOME": str(self.home / "config"),
+            "XDG_STATE_HOME": str(self.home / "state"),
+        }
         self.env = patch.dict(os.environ, env)
         self.env.start()
         os.environ.pop("GAUZY_APPIMAGE", None)
@@ -161,6 +166,14 @@ class GauzyDesktopTest(unittest.TestCase):
         self.assertTrue(gauzy_desktop.signed_in())
         config.write_text(json.dumps({"auth": {"token": "t", "isLogout": True}}))
         self.assertFalse(gauzy_desktop.signed_in())
+
+    def test_launch_pins_cwd_to_xdg_state_dir(self) -> None:
+        build_dir = self.home / "data" / "gauzy-desktop-timer" / "1.2.3-99"
+        expected_cwd = self.home / "state" / "gauzy-desktop-timer"
+        with patch.object(gauzy_desktop.process, "background") as background:
+            gauzy_desktop.launch(build_dir, "--flag")
+        self.assertTrue(expected_cwd.is_dir())
+        background.assert_called_once_with([build_dir / "AppRun", "--no-sandbox", "--flag"], cwd=expected_cwd)
 
 
 
