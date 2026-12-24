@@ -184,14 +184,15 @@
     "on-click": "sh -c '(sleep 0.5s; swaylock)' & disown",
     "format": "",
   },
-  "custom/hubstaff": {
-    "exec": "~/.local/bin/hubstaff-waybar watch",
+  "custom/gauzy": {
+    "exec": "~/.local/bin/gauzy-waybar watch",
     "return-type": "json",
     "restart-interval": 10,
     "format": "{}",
     "tooltip": true,
-    "on-click": "~/.local/bin/hubstaff-waybar toggle",
-    "on-click-right": "~/.local/bin/hubstaff-waybar open"
+    "on-click": "~/.local/bin/gauzy-waybar toggle",
+    "on-click-middle": "~/.local/bin/gauzy-waybar open",
+    "on-click-right": "~/.local/bin/gauzy-waybar dashboard"
   },
   "custom/power": {
     "tooltip": false,

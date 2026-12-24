@@ -20,7 +20,7 @@ from pathlib import Path
 from .paths import xdg_config_home
 
 DEFAULT_ALPHA = 0.2
-ACCENTS = ("#8fd694", "#f5c542")  # the Hubstaff module's tracking/paused text colours
+ACCENTS = ("#8fd694", "#f5c542")  # the Gauzy module's tracking/stopped text colours
 MIN_CONTRAST = 3.0
 SAMPLE_ROWS = (1, 3)  # inside the bar's 5px top margin, above every pill
 

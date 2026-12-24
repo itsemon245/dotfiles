@@ -22,6 +22,10 @@ def xdg_state_home() -> Path:
     return Path(os.environ.get("XDG_STATE_HOME", home() / ".local/state")).expanduser()
 
 
+def xdg_data_home() -> Path:
+    return Path(os.environ.get("XDG_DATA_HOME", home() / ".local/share")).expanduser()
+
+
 def cache_dir(name: str) -> Path:
     path = xdg_cache_home() / name
     path.mkdir(parents=True, exist_ok=True)

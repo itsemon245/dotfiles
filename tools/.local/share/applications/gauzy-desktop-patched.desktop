@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Gauzy Timer (patched)
+Comment=Gauzy Desktop Timer with the Linux screenshot and sign-in fixes (gauzy-desktop)
+Exec=gauzy-desktop
+Terminal=false
+Type=Application
+Icon=gauzy-desktop-timer
+StartupWMClass=gauzy-desktop-timer
+Categories=Office;
