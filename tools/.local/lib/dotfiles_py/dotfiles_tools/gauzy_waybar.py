@@ -25,6 +25,7 @@ hidden while Gauzy is not running.
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime
 import json
 import os
@@ -80,6 +81,42 @@ def read_config() -> dict | None:
         return json.loads((gauzy_desktop.config_dir() / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+
+
+def read_window_state() -> dict | None:
+    """Read Gauzy's persisted UI store, where TokenRefreshService writes refreshed tokens."""
+    try:
+        return json.loads((gauzy_desktop.config_dir() / "window-state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def jwt_expiry(token: str) -> tuple[int, int]:
+    """Return `(exp, iat)` from a JWT payload, or `(0, 0)` if it cannot be decoded."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return (0, 0)
+    try:
+        padding = "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(parts[1] + padding))
+        if not isinstance(payload, dict):
+            return (0, 0)
+        return (int(payload.get("exp") or 0), int(payload.get("iat") or 0))
+    except (ValueError, TypeError):
+        return (0, 0)
+
+
+def active_token(config: dict, window_state: dict | None = None) -> str:
+    """Return the freshest access token between config.json and window-state.json.
+
+    Gauzy writes the initial login token to config.json, but proactive refreshes
+    update `_gauzyStore.persist.token` in window-state.json without updating config.json.
+    """
+    config_token = (config.get("auth") or {}).get("token") or ""
+    state_token = (((window_state or {}).get("_gauzyStore") or {}).get("persist") or {}).get("token") or ""
+    if config_token and state_token:
+        return state_token if jwt_expiry(state_token) >= jwt_expiry(config_token) else config_token
+    return state_token or config_token
 
 
 def config_mtime() -> float:
@@ -159,9 +196,10 @@ def read_local(snap: Snapshot) -> Snapshot:
     """`snap` with Gauzy's own state re-read from its config (no server call)."""
     config = read_config() or {}
     auth = config.get("auth") or {}
+    token = active_token(config, read_window_state())
     return replace(
         snap,
-        signed_in=bool(auth.get("token")) and not auth.get("isLogout"),
+        signed_in=bool(token) and not auth.get("isLogout"),
         local_started=bool((config.get("appSetting") or {}).get("timerStarted")),
     )
 
@@ -171,13 +209,15 @@ def read_snapshot() -> Snapshot:
         return Snapshot(app_running=False)
     config = read_config() or {}
     auth = config.get("auth") or {}
+    token = active_token(config, read_window_state())
     snap = Snapshot(
         app_running=True,
-        signed_in=bool(auth.get("token")) and not auth.get("isLogout"),
+        signed_in=bool(token) and not auth.get("isLogout"),
         local_started=bool((config.get("appSetting") or {}).get("timerStarted")),
     )
     if not snap.signed_in:
         return snap
+    config = {**config, "auth": {**auth, "token": token}}
     try:
         data = fetch_status(config)
     except urllib.error.HTTPError as error:

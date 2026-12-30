@@ -6,9 +6,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import base64
 import datetime
+import json
 
-from dotfiles_tools.gauzy_waybar import Display, Snapshot, disagrees, format_duration, render, server_time, today_seconds
+from dotfiles_tools.gauzy_waybar import Display, Snapshot, active_token, disagrees, format_duration, render, server_time, today_seconds
 
 
 def tracking(**overrides) -> Snapshot:
@@ -83,8 +85,34 @@ class TodayTotalTest(unittest.TestCase):
         self.assertEqual(server_time(DAY.isoformat()), "2026-01-04 18:00:00")
 
 
-if __name__ == "__main__":
-    unittest.main()
+def fake_jwt(exp: int, iat: int = 0) -> str:
+    header = base64.urlsafe_b64encode(b'{"alg":"HS256"}').rstrip(b"=").decode("ascii")
+    payload = base64.urlsafe_b64encode(json.dumps({"exp": exp, "iat": iat}).encode()).rstrip(b"=").decode("ascii")
+    return f"{header}.{payload}.sig"
+
+
+class TokenTest(unittest.TestCase):
+    def test_prefers_newer_token_from_window_state(self) -> None:
+        stale = fake_jwt(exp=1000, iat=100)
+        fresh = fake_jwt(exp=2000, iat=1100)
+        config = {"auth": {"token": stale}}
+        window_state = {"_gauzyStore": {"persist": {"token": fresh}}}
+        self.assertEqual(active_token(config, window_state), fresh)
+
+    def test_keeps_config_token_when_newer_than_window_state(self) -> None:
+        older = fake_jwt(exp=1000, iat=100)
+        newer = fake_jwt(exp=3000, iat=2000)
+        config = {"auth": {"token": newer}}
+        window_state = {"_gauzyStore": {"persist": {"token": older}}}
+        self.assertEqual(active_token(config, window_state), newer)
+
+    def test_falls_back_to_config_token_without_window_state(self) -> None:
+        tok = fake_jwt(exp=1000, iat=100)
+        self.assertEqual(active_token({"auth": {"token": tok}}, None), tok)
+
+    def test_uses_window_state_token_when_config_token_missing(self) -> None:
+        tok = fake_jwt(exp=2000, iat=1000)
+        self.assertEqual(active_token({}, {"_gauzyStore": {"persist": {"token": tok}}}), tok)
 
 
 class DisplayTest(unittest.TestCase):
@@ -125,4 +153,8 @@ class DisplayTest(unittest.TestCase):
     def test_follows_gauzy_not_the_lagging_server(self) -> None:
         out = render(tracking(server_running=False), 0)
         self.assertEqual(out["class"][0], "tracking")
+
+
+if __name__ == "__main__":
+    unittest.main()
 
