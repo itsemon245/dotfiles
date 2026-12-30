@@ -10,6 +10,8 @@
 
 # CLI packages
 [cli:pacman]
+cmake
+rust
 ncdu
 tcpdump
 fd
