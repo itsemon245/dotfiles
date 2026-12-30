@@ -37,7 +37,6 @@ NEVER_INSIDE = (
     ".gnupg",
     ".mozilla",
     ".local/share/Steam",
-    ".local/share/Trash",
     "dotfiles",
 )
 

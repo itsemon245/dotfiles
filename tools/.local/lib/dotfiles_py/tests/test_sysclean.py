@@ -225,6 +225,40 @@ class CleanTest(TempHome):
             summary = self.run_clean(self.config(sysclean.Rule("uv", ".cache/uv", 2)))
         self.assertEqual(len(summary["failed"]), 1)
 
+    def test_aur_packages_keeps_only_newest_in_recent_folders(self) -> None:
+        old_pkg = self.put(".cache/yay/app/app-1.0-1-x86_64.pkg.tar.zst", age_days=10)
+        old_sig = self.put(".cache/yay/app/app-1.0-1-x86_64.pkg.tar.zst.sig", age_days=10)
+        new_pkg = self.put(".cache/yay/app/app-2.0-1-x86_64.pkg.tar.zst", age_days=1)
+        stale_pkg = self.put(".cache/yay/stale/stale-1.0-1-x86_64.pkg.tar.zst", age_days=60)
+        stale_old = self.put(".cache/yay/stale/stale-0.9-1-x86_64.pkg.tar.zst", age_days=70)
+        rule = sysclean.Rule("Old AUR packages (yay)", ".cache/yay", 1, min_age_days=30, mode="aur_packages")
+        self.run_clean(self.config(rule))
+        self.assertFalse(old_pkg.exists())
+        self.assertFalse(old_sig.exists())
+        self.assertTrue(new_pkg.exists())
+        self.assertTrue(stale_pkg.exists())
+        self.assertTrue(stale_old.exists())
+
+    def test_trash_respects_deletion_date_and_removes_trashinfo(self) -> None:
+        old_item = self.put(".local/share/Trash/files/old-file", age_days=90)
+        old_info = self.base / ".local/share/Trash/info/old-file.trashinfo"
+        old_info.parent.mkdir(parents=True, exist_ok=True)
+        old_date = (datetime.now() - timedelta(days=45)).strftime("%Y-%m-%dT%H:%M:%S")
+        old_info.write_text(f"[Trash Info]\nPath=/tmp/old-file\nDeletionDate={old_date}\n")
+
+        # File itself is 90 days old, but trashed only 2 days ago -> must be kept!
+        fresh_item = self.put(".local/share/Trash/files/fresh-file", age_days=90)
+        fresh_info = self.base / ".local/share/Trash/info/fresh-file.trashinfo"
+        fresh_date = (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S")
+        fresh_info.write_text(f"[Trash Info]\nPath=/tmp/fresh-file\nDeletionDate={fresh_date}\n")
+
+        rule = sysclean.Rule("Trash", ".local/share/Trash/files", 1, min_age_days=30, mode="trash")
+        self.run_clean(self.config(rule))
+        self.assertFalse(old_item.exists())
+        self.assertFalse(old_info.exists())
+        self.assertTrue(fresh_item.exists())
+        self.assertTrue(fresh_info.exists())
+
     def test_rule_from_config_cannot_reach_protected_paths(self) -> None:
         key = self.put(".ssh/id_key")
         summary = self.run_clean(self.config(sysclean.Rule("bad", ".ssh", 3, whole=True)))
@@ -299,8 +333,89 @@ class DockerTest(unittest.TestCase):
 
     def test_source_never_prunes_or_forces(self) -> None:
         source = Path(docker.__file__).read_text() + Path(sysclean.__file__).read_text()
+        allowed = source.replace('"builder", "prune", "--force"', "").replace('"store", "prune"', "")
         for banned in ('"prune"', '"-f"', '"--force"', '"-a"', "shell=True", '"volume", "rm"'):
-            self.assertNotIn(banned, source.replace('"pnpm", "store", "prune"', ""))
+            self.assertNotIn(banned, allowed)
+
+    def test_parse_size_and_build_cache(self) -> None:
+        self.assertEqual(docker.parse_size("7.247GB (99%)"), 7_247_000_000)
+        self.assertEqual(docker.parse_size("512MB (100%)"), 512_000_000)
+        self.assertEqual(docker.parse_size("0B"), 0)
+        df_out = '{"Type":"Images","Reclaimable":"1GB"}\n{"Type":"Build Cache","Reclaimable":"2.5GB (100%)"}\n'
+        with patch.object(docker, "_output", return_value=df_out):
+            self.assertEqual(docker.build_cache_reclaimable(), 2_500_000_000)
+
+    def test_image_grouping_and_obvious_heuristics(self) -> None:
+        tilt1 = self.image("a", "127.0.0.1:37897/keycloak:tilt-1", age=20)
+        tilt2 = self.image("b", "127.0.0.1:41551/keycloak:tilt-2", age=18)
+        local_try = self.image("c", "strontium-proto-hub:latest", age=8)
+        fresh = self.image("d", "nginx:1.27", age=2)
+        self.assertEqual(docker.image_group_key(tilt1), "127.0.0.1:*/keycloak")
+        self.assertEqual(docker.image_group_key(tilt2), "127.0.0.1:*/keycloak")
+        self.assertTrue(docker.is_obvious_image(tilt1, self.now))
+        self.assertTrue(docker.is_obvious_image(local_try, self.now))
+        self.assertFalse(docker.is_obvious_image(fresh, self.now))
+
+        groups = sysclean.group_unused_images([tilt1, tilt2, fresh], self.now)
+        by_key = {g.key: g for g in groups}
+        self.assertEqual(len(by_key["127.0.0.1:*/keycloak"].items), 2)
+        self.assertTrue(by_key["127.0.0.1:*/keycloak"].preselected)
+        self.assertFalse(by_key["nginx"].preselected)
+        for group in groups:
+            self.assertNotIn(",", group.label)
+
+    def test_stopped_container_grouping_and_preselection(self) -> None:
+        old_time = self.now - timedelta(days=20)
+        new_time = self.now - timedelta(days=1)
+        img_a = docker.Image("sha256:a", ("proto-web:1",), 500_000_000, old_time)
+        img_b = docker.Image("sha256:b", ("postgres:17",), 200_000_000, new_time)
+        c1 = docker.Container("c1", "proto-web-1", "sha256:a", "proto-web:1", "proto", old_time)
+        c2 = docker.Container("c2", "proto-api-1", "sha256:a", "proto-web:1", "proto", old_time)
+        c3 = docker.Container("c3", "pg-dev", "sha256:b", "postgres:17", "", new_time)
+        groups = sysclean.group_stopped_containers([c1, c2, c3], {"sha256:a": img_a, "sha256:b": img_b}, self.now)
+        by_key = {g.key: g for g in groups}
+        self.assertEqual(len(by_key["project:proto"].items), 2)
+        self.assertTrue(by_key["project:proto"].preselected)
+        self.assertEqual(by_key["project:proto"].size, 500_000_000)
+        self.assertFalse(by_key["container:pg-dev"].preselected)
+
+    def test_choose_groups_gum_and_fallback(self) -> None:
+        img1 = self.image("a", "old-app:1", age=20)
+        img2 = self.image("b", "new-app:1", age=2)
+        groups = sysclean.group_unused_images([img1, img2], self.now)
+        # Non-TTY always returns nothing
+        with patch("sys.stdin.isatty", return_value=False):
+            self.assertEqual(sysclean.choose_groups("hdr", groups, "images", use_gum=True), [])
+        # gum mode preselects obvious groups and asks one final confirmation
+        gum_res = subprocess.CompletedProcess(["gum"], 0, groups[0].label + "\n", "")
+        with (
+            patch("sys.stdin.isatty", return_value=True),
+            patch.object(sysclean.subprocess, "run", return_value=gum_res) as run_mock,
+            patch("builtins.input", return_value="y"),
+        ):
+            picked = sysclean.choose_groups("hdr", groups, "images", use_gum=True)
+        self.assertEqual(picked, list(groups[0].items))
+        self.assertIn("--selected", run_mock.call_args.args[0])
+        # Fallback mode supports y / n / q
+        with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", side_effect=["y", "q"]):
+            picked = sysclean.choose_groups("hdr", groups, "images", use_gum=False)
+        self.assertEqual(picked, list(groups[0].items))
+
+    def test_ephemeral_images_are_level_two_and_not_level_three(self) -> None:
+        tilt = self.image("a", "127.0.0.1:37897/hub:tilt-1", age=10)
+        fresh_tilt = self.image("b", "127.0.0.1:37897/hub:tilt-2", age=1)
+        normal = self.image("c", "myapp:1", age=20)
+        config = sysclean.Config()
+        with (
+            patch.object(docker, "available", return_value=True),
+            patch.object(docker, "images", return_value=[tilt, fresh_tilt, normal]),
+            patch.object(docker, "used_image_ids", return_value=set()),
+            patch.object(docker, "build_cache_reclaimable", return_value=0),
+            patch.object(docker, "stopped_containers", return_value=[]),
+        ):
+            plan = sysclean.docker_images(3, config)
+        self.assertEqual(plan.ephemeral, [tilt])
+        self.assertEqual(plan.tagged, [fresh_tilt, normal])
 
     def test_listing_includes_dangling_images(self) -> None:
         listed = {

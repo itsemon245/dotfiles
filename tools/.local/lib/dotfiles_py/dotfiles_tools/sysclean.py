@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 import tomllib
@@ -21,9 +22,9 @@ from .paths import xdg_config_home, xdg_state_home
 
 GIB = 1024**3
 SERVICE = "sysclean"
-BROWSERS = ("chrome", "firefox", "firefox-bin", "chromium")
 BUILDERS = ("yay", "paru", "pacman", "makepkg")
 PROTECTED_IMAGES = ("my/php:*", "php:*-cli")
+EPHEMERAL_IMAGES = ("127.0.0.1:*/*", "localhost:*/*", "*:tilt-*")
 DEFAULT_ROOTS = ("Work", "Projects", ".codex/worktrees", "Documents")
 INFO_PATHS = (
     ("Steam library", ".local/share/Steam/steamapps"),
@@ -40,14 +41,18 @@ PACMAN_CACHE = Path("/var/cache/pacman/pkg")
 LEVELS_HELP = """\
 levels (each level includes the ones below it):
   1  safe     Regenerable leftovers nobody needs: AUR build folders (yay,
-              paru) and dangling Docker images, both only once they are
-              older than 30 days. Safe to run unattended.
-  2  caches   Download and build caches: uv, npm, pnpm, Gradle, Go, pip,
-              Composer and browser caches, plus "pnpm store prune". Costs a
-              re-download later. Skipped while the owning app is running.
-  3  review   Docker images no container uses, and leftovers you list in
-              local.toml. Asks before each item; without a terminal it
-              removes nothing at this level.
+              paru), old built AUR packages (keeping latest 1), Trash items,
+              and dangling Docker images, aged 30+ days where applicable.
+              Safe to run unattended.
+  2  caches   Download and build caches: uv, npm, pnpm, Gradle, Go (build and
+              module), pip, Cargo, pub-cache, Composer, Intelephense, browser
+              and Electron app caches, Docker build cache, throwaway dev
+              Docker images (localhost/Tilt, 7+ days), plus "pnpm store
+              prune". Costs a re-download later. Skipped while the owning app
+              is running.
+  3  review   Stopped Docker containers, Docker images no container uses, and
+              leftovers you list in local.toml. Uses a multi-select checklist
+              (gum) or grouped prompts; without a terminal removes nothing.
   4  report   Worktrees, Docker volumes, orphaned packages, games and models.
               Never removed by this tool; see "sysclean report".
 
@@ -69,6 +74,7 @@ class Rule:
     whole: bool = False  # remove the directory itself, not only its contents
     min_age_days: int = 0
     blocked_by: tuple[str, ...] = ()
+    mode: str = "dir"  # "dir", "aur_packages", or "trash"
 
 
 @dataclass
@@ -76,8 +82,11 @@ class Config:
     warn_gb: float = 30
     critical_gb: float = 10
     age_days: int = 30
+    ephemeral_days: int = 7
+    stale_days: int = 14
     rules: list[Rule] = field(default_factory=list)
     protected_images: tuple[str, ...] = PROTECTED_IMAGES
+    ephemeral_images: tuple[str, ...] = EPHEMERAL_IMAGES
     roots: tuple[str, ...] = DEFAULT_ROOTS
     repos: dict[str, str] = field(default_factory=dict)
 
@@ -89,6 +98,7 @@ class RulePlan:
     kept: int = 0
     kept_size: int = 0
     skipped: str | None = None
+    noun: str = "folders"
 
     @property
     def size(self) -> int:
@@ -98,17 +108,33 @@ class RulePlan:
 def default_rules(age_days: int) -> list[Rule]:
     return [
         Rule("AUR build cache (yay)", ".cache/yay", 1, min_age_days=age_days, blocked_by=BUILDERS),
+        Rule("Old AUR packages (yay)", ".cache/yay", 1, min_age_days=age_days, blocked_by=BUILDERS, mode="aur_packages"),
         Rule("AUR build cache (paru)", ".cache/paru", 1, min_age_days=age_days, blocked_by=BUILDERS),
+        Rule("Old AUR packages (paru)", ".cache/paru/clone", 1, min_age_days=age_days, blocked_by=BUILDERS, mode="aur_packages"),
+        Rule("Trash", ".local/share/Trash/files", 1, min_age_days=age_days, mode="trash"),
         Rule("uv cache", ".cache/uv", 2),
         Rule("npm cache", ".npm/_cacache", 2),
         Rule("pnpm metadata cache", ".cache/pnpm", 2),
         Rule("Gradle cache", ".gradle/caches", 2, blocked_by=("GradleDaemon",)),
-        Rule("Go build cache", ".cache/go-build", 2),
+        Rule("Go build cache", ".cache/go-build", 2, blocked_by=("go",)),
+        Rule("Go module cache", "go/pkg/mod", 2, blocked_by=("go",)),
         Rule("pip cache", ".cache/pip", 2),
+        Rule("Cargo registry cache", ".cargo/registry/cache", 2, blocked_by=("cargo", "rustc")),
+        Rule("Cargo registry sources", ".cargo/registry/src", 2, blocked_by=("cargo", "rustc")),
+        Rule("Dart/Flutter pub cache", ".pub-cache", 2, blocked_by=("dart", "flutter")),
         Rule("Composer cache", ".cache/composer", 2),
-        Rule("Chrome cache", ".cache/google-chrome", 2, blocked_by=BROWSERS),
-        Rule("Chromium cache", ".cache/chromium", 2, blocked_by=BROWSERS),
-        Rule("Firefox cache", ".cache/mozilla", 2, blocked_by=BROWSERS),
+        Rule("Intelephense index", ".config/intelephense/workspace", 2),
+        Rule("Chrome cache", ".cache/google-chrome", 2, blocked_by=("chrome",)),
+        Rule("Chromium cache", ".cache/chromium", 2, blocked_by=("chromium",)),
+        Rule("Firefox cache", ".cache/mozilla", 2, blocked_by=("firefox", "firefox-bin")),
+        Rule("Slack cache", ".config/Slack/Cache", 2, blocked_by=("slack",)),
+        Rule("Slack code cache", ".config/Slack/Code Cache", 2, blocked_by=("slack",)),
+        Rule("Claude cache", ".config/Claude/Cache", 2, blocked_by=("claude-desktop",)),
+        Rule("Claude code cache", ".config/Claude/Code Cache", 2, blocked_by=("claude-desktop",)),
+        Rule("Discord cache", ".config/discord/Cache", 2, blocked_by=("Discord", "discord")),
+        Rule("Thumbnail cache", ".cache/thumbnails", 2),
+        Rule("TypeScript cache", ".cache/typescript", 2),
+        Rule("NVIDIA shader cache", ".cache/nvidia", 2),
     ]
 
 
@@ -126,7 +152,11 @@ def load_config(path: Path | None = None) -> Config:
     config.warn_gb = float(watch.get("warn_gb", config.warn_gb))
     config.critical_gb = float(watch.get("critical_gb", config.critical_gb))
     config.age_days = int(data.get("age_days", config.age_days))
-    config.protected_images = PROTECTED_IMAGES + tuple(data.get("docker", {}).get("protected", ()))
+    docker_cfg = data.get("docker", {})
+    config.protected_images = PROTECTED_IMAGES + tuple(docker_cfg.get("protected", ()))
+    config.ephemeral_images = EPHEMERAL_IMAGES + tuple(docker_cfg.get("ephemeral", ()))
+    config.ephemeral_days = int(docker_cfg.get("ephemeral_days", config.ephemeral_days))
+    config.stale_days = int(docker_cfg.get("stale_days", config.stale_days))
     trees = data.get("worktrees", {})
     config.roots = tuple(trees.get("roots", DEFAULT_ROOTS))
     config.repos = dict(trees.get("repos", {}))
@@ -146,6 +176,67 @@ def human(size: float) -> str:
     return f"{size / GIB:.2f}G" if size >= GIB / 10 else f"{size / 1024**2:.0f}M"
 
 
+def _trash_deleted_at(info_file: Path, fallback: float) -> float:
+    """Deletion timestamp from FreeDesktop .trashinfo, falling back to mtime."""
+    if info_file.is_file() and not info_file.is_symlink():
+        try:
+            text = info_file.read_text(encoding="utf-8", errors="replace")
+            match = re.search(r"^DeletionDate=(\S+)", text, flags=re.MULTILINE)
+            if match:
+                return datetime.fromisoformat(match.group(1)).timestamp()
+        except (OSError, ValueError):
+            pass
+        try:
+            return os.lstat(info_file).st_mtime
+        except OSError:
+            pass
+    return fallback
+
+
+def _plan_aur_packages(plan: RulePlan, root: Path, cutoff: float) -> None:
+    """Keep only the newest built .pkg.tar.* archive inside recent AUR folders."""
+    plan.noun = "packages"
+    for entry in sorted(root.iterdir()):
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        usage = guard.measure(entry)
+        if plan.rule.min_age_days and usage.newest <= cutoff:
+            continue  # whole folder is already covered by the AUR build cache rule
+        archives = [
+            child
+            for child in entry.iterdir()
+            if not child.is_symlink()
+            and child.is_file()
+            and ".pkg.tar." in child.name
+            and not child.name.endswith(".sig")
+        ]
+        if len(archives) <= 1:
+            continue
+        archives.sort(key=lambda item: os.lstat(item).st_mtime, reverse=True)
+        for old in archives[1:]:
+            plan.items.append((old, guard.measure(old).size))
+            sig = old.with_name(old.name + ".sig")
+            if sig.is_file() and not sig.is_symlink():
+                plan.items.append((sig, guard.measure(sig).size))
+
+
+def _plan_trash(plan: RulePlan, root: Path, cutoff: float) -> None:
+    """Remove Trash items deleted more than min_age_days ago, plus their .trashinfo."""
+    plan.noun = "items"
+    info_dir = root.parent / "info"
+    for entry in sorted(root.iterdir()):
+        usage = guard.measure(entry)
+        info_file = info_dir / f"{entry.name}.trashinfo"
+        deleted_at = _trash_deleted_at(info_file, usage.newest)
+        if plan.rule.min_age_days and deleted_at > cutoff:
+            plan.kept += 1
+            plan.kept_size += usage.size
+        else:
+            plan.items.append((entry, usage.size))
+            if info_file.is_file() and not info_file.is_symlink():
+                plan.items.append((info_file, guard.measure(info_file).size))
+
+
 def plan_rule(rule: Rule, base: Path, now: float, running: set[str], busy: dict[Path, set[str]]) -> RulePlan:
     plan = RulePlan(rule)
     root, reason = guard.check_target(base, rule.path)
@@ -159,16 +250,21 @@ def plan_rule(rule: Rule, base: Path, now: float, running: set[str], busy: dict[
     if blockers:
         plan.skipped = "running: " + ", ".join(blockers)
         return plan
-    entries = [root] if rule.whole else sorted(root.iterdir())
     cutoff = now - rule.min_age_days * 86400
     try:
-        for entry in entries:
-            usage = guard.measure(entry)
-            if rule.min_age_days and usage.newest > cutoff:
-                plan.kept += 1
-                plan.kept_size += usage.size
-            else:
-                plan.items.append((entry, usage.size))
+        if rule.mode == "aur_packages":
+            _plan_aur_packages(plan, root, cutoff)
+        elif rule.mode == "trash":
+            _plan_trash(plan, root, cutoff)
+        else:
+            entries = [root] if rule.whole else sorted(root.iterdir())
+            for entry in entries:
+                usage = guard.measure(entry)
+                if rule.min_age_days and usage.newest > cutoff:
+                    plan.kept += 1
+                    plan.kept_size += usage.size
+                else:
+                    plan.items.append((entry, usage.size))
     except (ToolError, OSError) as error:
         plan.items.clear()
         plan.skipped = str(error)
@@ -191,26 +287,164 @@ def confirm(question: str) -> bool:
 
 @dataclass
 class DockerPlan:
-    dangling: list[docker.Image] = field(default_factory=list)  # old enough to remove
+    dangling: list[docker.Image] = field(default_factory=list)  # old enough to remove, level 1
     recent: list[docker.Image] = field(default_factory=list)  # dangling, but kept for now
+    ephemeral: list[docker.Image] = field(default_factory=list)  # throwaway dev builds, level 2
     tagged: list[docker.Image] = field(default_factory=list)  # unused tagged images, level 3
+    stopped: list[docker.Container] = field(default_factory=list)  # exited/created/dead containers, level 3
+    all_images: list[docker.Image] = field(default_factory=list)
+    build_cache: int = 0  # reclaimable build cache bytes, level 2
     skipped: str | None = None
 
 
+@dataclass(frozen=True)
+class ReviewGroup:
+    key: str
+    label: str
+    items: tuple[Any, ...]
+    size: int
+    preselected: bool
+
+
+def _age_label(moment: datetime | None, now: datetime) -> str:
+    if moment is None:
+        return "age unknown"
+    days = max(0, (now - moment).days)
+    if days == 0:
+        return "today"
+    if days < 30:
+        return f"{days}d ago"
+    return f"{days // 30}mo ago"
+
+
+def group_stopped_containers(
+    containers: list[docker.Container],
+    images_by_id: dict[str, docker.Image],
+    now: datetime,
+    stale_days: int = 14,
+) -> list[ReviewGroup]:
+    buckets: dict[str, list[docker.Container]] = {}
+    for container in containers:
+        key = f"project:{container.project}" if container.project else f"container:{container.name}"
+        buckets.setdefault(key, []).append(container)
+    groups: list[ReviewGroup] = []
+    for key, members in buckets.items():
+        project = members[0].project
+        times = [c.finished for c in members if c.finished is not None]
+        newest = max(times) if times else None
+        age_text = _age_label(newest, now)
+        preselected = bool(times) and all(c.finished is not None and (now - c.finished).days >= stale_days for c in members)
+        pinned_ids = {c.image_id for c in members if c.image_id in images_by_id}
+        unlockable = sum(images_by_id[img_id].size for img_id in pinned_ids)
+        if project:
+            label = f"{project} ({len(members)} stopped · {age_text} · ~{human(unlockable)} images)"
+        else:
+            c = members[0]
+            ref = (c.image_ref or "container").replace(",", " /")
+            label = f"{c.name} ({ref} · {age_text})"
+        groups.append(ReviewGroup(key, label, tuple(members), unlockable, preselected))
+    return sorted(groups, key=lambda g: (-g.size, g.key))
+
+
+def group_unused_images(
+    images: list[docker.Image],
+    now: datetime,
+    stale_days: int = 14,
+) -> list[ReviewGroup]:
+    buckets: dict[str, list[docker.Image]] = {}
+    for image in images:
+        buckets.setdefault(docker.image_group_key(image), []).append(image)
+    groups: list[ReviewGroup] = []
+    for repo, members in buckets.items():
+        total = sum(img.size for img in members)
+        times = [img.created for img in members if img.created is not None]
+        newest = max(times) if times else None
+        age_text = _age_label(newest, now)
+        preselected = all(docker.is_obvious_image(img, now, stale_days) for img in members)
+        if len(members) == 1:
+            clean_name = members[0].label.replace(",", " /")
+            label = f"{human(total):>6}  {clean_name} ({age_text})"
+        else:
+            label = f"{human(total):>6}  {repo} ({len(members)} images · {age_text})"
+        groups.append(ReviewGroup(repo, label, tuple(members), total, preselected))
+    return sorted(groups, key=lambda g: (-g.size, g.key))
+
+
+def _choose_with_gum(header: str, groups: list[ReviewGroup], noun: str) -> list[Any]:
+    cmd = ["gum", "choose", "--no-limit", "--height", "20", "--header", header]
+    preselected = [g.label for g in groups if g.preselected]
+    if preselected:
+        cmd.extend(["--selected", ",".join(preselected)])
+    result = subprocess.run(cmd, input="\n".join(g.label for g in groups) + "\n", stdout=subprocess.PIPE, text=True)
+    if result.returncode == 130:
+        raise KeyboardInterrupt
+    if result.returncode != 0:
+        return []
+    picked_labels = {line for line in result.stdout.splitlines() if line}
+    selected = [item for group in groups if group.label in picked_labels for item in group.items]
+    if not selected:
+        return []
+    if not confirm(f"Remove {len(selected)} selected {noun}?"):
+        return []
+    return selected
+
+
+def choose_groups(header: str, groups: list[ReviewGroup], noun: str, *, use_gum: bool | None = None) -> list[Any]:
+    """Let the user pick Level 3 Docker groups via gum multi-select or grouped prompts."""
+    if not groups or not sys.stdin.isatty():
+        return []
+    if use_gum is None:
+        use_gum = process.command_exists("gum")
+    if use_gum:
+        return _choose_with_gum(header, groups, noun)
+    selected: list[Any] = []
+    for group in groups:
+        hint = " [suggested]" if group.preselected else ""
+        if len(group.items) == 1:
+            answer = input(f"Remove {group.label}{hint}? [y/N/q] ").strip().lower()
+            if answer == "q":
+                break
+            if answer == "y":
+                selected.extend(group.items)
+        else:
+            answer = input(f"Remove {group.label}{hint}? [y/N/i/q] ").strip().lower()
+            if answer == "q":
+                break
+            if answer == "y":
+                selected.extend(group.items)
+            elif answer == "i":
+                for item in group.items:
+                    item_name = getattr(item, "label", getattr(item, "name", str(item)))
+                    if confirm(f"  Remove {item_name}?"):
+                        selected.append(item)
+    return selected
+
+
 def docker_images(level: int, config: Config) -> DockerPlan:
-    """Dangling and unused tagged images, or why Docker rules are skipped."""
+    """Dangling, ephemeral dev, and unused tagged images, plus stopped containers and build cache."""
     if not docker.available():
         return DockerPlan(skipped="Docker is not available")
     try:
         images = docker.images()
         used = docker.used_image_ids()
+        build_cache = docker.build_cache_reclaimable() if level >= 2 else 0
+        stopped = docker.stopped_containers() if level >= 3 else []
     except (ToolError, OSError, ValueError) as error:
         return DockerPlan(skipped=str(error))
     now = datetime.now().astimezone()
     unused = docker.candidates(images, used, config.protected_images, tagged=False, now=now, min_age_days=0)
     dangling = docker.candidates(images, used, config.protected_images, tagged=False, now=now, min_age_days=config.age_days)
-    tagged = docker.candidates(images, used, config.protected_images, tagged=True, now=now, min_age_days=0) if level >= 3 else []
-    return DockerPlan(dangling, [image for image in unused if image not in dangling], tagged)
+    all_tagged = docker.candidates(images, used, config.protected_images, tagged=True, now=now, min_age_days=0) if level >= 2 else []
+    ephemeral = [
+        img
+        for img in all_tagged
+        if docker.is_protected(img, config.ephemeral_images)
+        and img.created is not None
+        and (now - img.created).days >= config.ephemeral_days
+    ]
+    ephemeral_ids = {img.id for img in ephemeral}
+    tagged = [img for img in all_tagged if img.id not in ephemeral_ids] if level >= 3 else []
+    return DockerPlan(dangling, [image for image in unused if image not in dangling], ephemeral, tagged, stopped, images, build_cache)
 
 
 def kept_note(count: int, size: int, age_days: int, noun: str) -> str:
@@ -238,7 +472,7 @@ def clean(level: int, apply: bool, config: Config, base: Path) -> dict[str, Any]
             continue
         if plan.kept:
             summary["kept"] += plan.kept_size
-            print(f"KEEP    {human(plan.kept_size):>8}  {plan.rule.name}: {kept_note(plan.kept, plan.kept_size, plan.rule.min_age_days, 'folders')}")
+            print(f"KEEP    {human(plan.kept_size):>8}  {plan.rule.name}: {kept_note(plan.kept, plan.kept_size, plan.rule.min_age_days, plan.noun)}")
         if not plan.items:
             continue
         kept = f" ({plan.kept} recent kept)" if plan.kept else ""
@@ -253,6 +487,7 @@ def clean(level: int, apply: bool, config: Config, base: Path) -> dict[str, Any]
         remove_paths(plan)
 
     images = docker_images(level, config)
+    now = datetime.now().astimezone()
     if images.skipped:
         summary["skipped"].append(f"Docker: {images.skipped}")
         print(f"SKIP    Docker: {images.skipped}")
@@ -260,19 +495,84 @@ def clean(level: int, apply: bool, config: Config, base: Path) -> dict[str, Any]
         size = sum(image.size for image in images.recent)
         summary["kept"] += size
         print(f"KEEP    {human(size):>8}  Dangling Docker images: {kept_note(len(images.recent), size, config.age_days, 'images')}")
-    for image, needs_confirmation in [(item, False) for item in images.dangling] + [(item, True) for item in images.tagged]:
+
+    # Level 1 (dangling) and Level 2 (ephemeral dev builds) — no prompt needed.
+    for image in images.dangling + images.ephemeral:
         summary["planned"] += image.size
         print(f"{'REMOVE ' if apply else 'PREVIEW'} {human(image.size):>8}  Docker image {image.label}")
         if not apply:
-            continue
-        if needs_confirmation and not confirm(f"Remove image {image.label}?"):
-            summary["skipped"].append(f"{image.label}: not confirmed")
             continue
         error = docker.remove_image(image)
         if error:
             summary["failed"].append(f"{image.label}: {error}")
         else:
             summary["removed"] += 1
+
+    if level >= 2 and images.build_cache:
+        summary["planned"] += images.build_cache
+        print(f"{'REMOVE ' if apply else 'PREVIEW'} {human(images.build_cache):>8}  Docker build cache")
+        if apply:
+            error = docker.prune_build_cache()
+            if error:
+                summary["failed"].append(f"Docker build cache: {error}")
+            else:
+                summary["removed"] += 1
+
+    # Level 3: stopped containers first (so removing a stack unlocks its images).
+    removed_containers = 0
+    if level >= 3 and images.stopped:
+        images_by_id = {img.id: img for img in images.all_images}
+        container_groups = group_stopped_containers(images.stopped, images_by_id, now, config.stale_days)
+        for group in container_groups:
+            marker = " [suggested]" if group.preselected else ""
+            print(f"{'REVIEW ' if apply else 'PREVIEW'} {'':>8}  Stopped containers: {group.label}{marker}")
+        if apply:
+            chosen_containers = choose_groups(
+                "Stopped Docker containers (Space to toggle, Enter to confirm)",
+                container_groups,
+                "containers",
+            )
+            if not chosen_containers:
+                summary["skipped"].append(f"Stopped containers ({len(images.stopped)}): not confirmed")
+            for container in chosen_containers:
+                error = docker.remove_container(container)
+                if error:
+                    summary["failed"].append(f"container {container.name}: {error}")
+                else:
+                    summary["removed"] += 1
+                    removed_containers += 1
+
+    # Re-evaluate unused tagged images if stopped containers were removed.
+    tagged_candidates = images.tagged
+    if apply and removed_containers:
+        try:
+            refreshed_used = docker.used_image_ids()
+            all_tagged = docker.candidates(images.all_images, refreshed_used, config.protected_images, tagged=True, now=now, min_age_days=0)
+            already_removed = {img.id for img in images.ephemeral}
+            tagged_candidates = [img for img in all_tagged if img.id not in already_removed]
+        except (ToolError, OSError, ValueError):
+            pass
+
+    if level >= 3 and tagged_candidates:
+        image_groups = group_unused_images(tagged_candidates, now, config.stale_days)
+        for group in image_groups:
+            summary["planned"] += group.size
+            marker = " [suggested]" if group.preselected else ""
+            print(f"{'REVIEW ' if apply else 'PREVIEW'} {human(group.size):>8}  Docker images: {group.label}{marker}")
+        if apply:
+            chosen_images = choose_groups(
+                "Unused Docker images (Space to toggle, Enter to confirm)",
+                image_groups,
+                "images",
+            )
+            if not chosen_images:
+                summary["skipped"].append(f"Unused Docker images ({len(tagged_candidates)}): not confirmed")
+            for image in chosen_images:
+                error = docker.remove_image(image)
+                if error:
+                    summary["failed"].append(f"{image.label}: {error}")
+                else:
+                    summary["removed"] += 1
 
     if level >= 2 and process.command_exists("pnpm"):
         print(f"{'RUN    ' if apply else 'PREVIEW'} {'':>8}  pnpm store prune")
@@ -448,6 +748,7 @@ def report_data(config: Config, base: Path) -> dict[str, Any]:
                     "bytes": plan.size,
                     "kept": plan.kept,
                     "kept_size": human(plan.kept_size),
+                    "kept_noun": plan.noun,
                     "min_age_days": plan.rule.min_age_days,
                     "skipped": plan.skipped,
                 }
@@ -458,8 +759,16 @@ def report_data(config: Config, base: Path) -> dict[str, Any]:
         },
         "docker": {
             "unavailable": docker_reason,
+            "build_cache": human(images.build_cache) if images.build_cache else None,
             "dangling": [{"image": image.label, "size": human(image.size)} for image in images.dangling],
             "dangling_recent": [{"image": image.label, "size": human(image.size)} for image in images.recent],
+            "ephemeral": [{"image": image.label, "size": human(image.size)} for image in images.ephemeral],
+            "stopped_containers": [
+                {"label": group.label, "count": len(group.items), "preselected": group.preselected}
+                for group in group_stopped_containers(
+                    images.stopped, {img.id: img for img in images.all_images}, datetime.now().astimezone(), config.stale_days
+                )
+            ],
             "unused_tagged": [{"image": image.label, "size": human(image.size)} for image in images.tagged],
             "unattached_volumes": None if volumes is None else [asdict(volume) for volume in volumes],
         },
@@ -480,7 +789,8 @@ def print_report(data: dict[str, Any]) -> None:
         for row in rows:
             state = f"skipped: {row['skipped']}" if row["skipped"] else ""
             if row["kept"]:
-                state = f"{state}  + {row['kept_size']} kept, {row['kept']} folders newer than {row['min_age_days']} days".strip()
+                noun = row.get("kept_noun", "folders")
+                state = f"{state}  + {row['kept_size']} kept, {row['kept']} {noun} newer than {row['min_age_days']} days".strip()
             print(f"  {row['size']:>8}  {row['name']}  {state}".rstrip())
         if level == "1":
             for image in data["docker"]["dangling"]:
@@ -488,11 +798,21 @@ def print_report(data: dict[str, Any]) -> None:
             recent = data["docker"].get("dangling_recent") or []
             if recent:
                 print(f"  {'':>8}  + {len(recent)} dangling Docker images kept until they are {data['age_days']} days old")
+        if level == "2":
+            if data["docker"].get("build_cache"):
+                print(f"  {data['docker']['build_cache']:>8}  Docker build cache")
+            for image in data["docker"].get("ephemeral") or []:
+                print(f"  {image['size']:>8}  Docker dev image {image['image']}")
         if level == "3":
+            for group in data["docker"].get("stopped_containers") or []:
+                print(f"  {'':>8}  Stopped containers: {group['label']}")
             for image in data["docker"]["unused_tagged"]:
                 print(f"  {image['size']:>8}  Docker image {image['image']}")
-        if not rows and not (level == "1" and (data["docker"]["dangling"] or data["docker"].get("dangling_recent"))) and not (
-            level == "3" and data["docker"]["unused_tagged"]
+        if (
+            not rows
+            and not (level == "1" and (data["docker"]["dangling"] or data["docker"].get("dangling_recent")))
+            and not (level == "2" and (data["docker"].get("build_cache") or data["docker"].get("ephemeral")))
+            and not (level == "3" and (data["docker"]["unused_tagged"] or data["docker"].get("stopped_containers")))
         ):
             print("  nothing to clean")
         print()
