@@ -84,6 +84,7 @@ class Config:
     age_days: int = 30
     ephemeral_days: int = 7
     stale_days: int = 14
+    worktree_warn: int = 15
     rules: list[Rule] = field(default_factory=list)
     protected_images: tuple[str, ...] = PROTECTED_IMAGES
     ephemeral_images: tuple[str, ...] = EPHEMERAL_IMAGES
@@ -160,6 +161,7 @@ def load_config(path: Path | None = None) -> Config:
     trees = data.get("worktrees", {})
     config.roots = tuple(trees.get("roots", DEFAULT_ROOTS))
     config.repos = dict(trees.get("repos", {}))
+    config.worktree_warn = int(trees.get("warn_count", config.worktree_warn))
     config.rules = default_rules(config.age_days)
     for item in data.get("rules", []):
         try:
@@ -631,14 +633,17 @@ def disk_level(free: float, config: Config) -> str:
 
 
 def watch(config: Config, path: Path = Path("/")) -> int:
-    """Notify once per crossing into a worse level. Never removes anything."""
+    """Notify once per crossing into a worse level or above worktree cap. Never removes anything."""
     free = shutil.disk_usage(path).free
     level = disk_level(free, config)
     state_file = watch_state_file()
     try:
-        previous = json.loads(state_file.read_text(encoding="utf-8")).get("level", "ok")
-    except (OSError, ValueError, AttributeError):
-        previous = "ok"
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict):
+            saved = {}
+    except (OSError, ValueError):
+        saved = {}
+    previous = saved.get("level", "ok")
     order = ("ok", "warning", "critical")
     if order.index(level) > order.index(previous if previous in order else "ok"):
         try:
@@ -654,9 +659,30 @@ def watch(config: Config, path: Path = Path("/")) -> int:
             urgency="critical" if level == "critical" else "normal",
             key="sysclean-low-disk",
         )
+
+    worktrees_over = False
+    if config.worktree_warn > 0:
+        try:
+            home = guard.check_base(guard.real_home())
+            roots = [home / root for root in config.roots if (home / root).is_dir()]
+            count = len(worktrees.discover(roots))
+            worktrees_over = count > config.worktree_warn
+            if worktrees_over and not saved.get("worktrees_warned"):
+                notify.post(
+                    SERVICE,
+                    f"🌿 {count} git worktrees",
+                    "Run 'wt clean' to remove merged or stale worktrees.",
+                    icon="folder",
+                    urgency="normal",
+                    key="sysclean-worktrees",
+                    ttl=7 * 86400,
+                )
+        except (ToolError, OSError):
+            pass
+
     try:
         state_file.parent.mkdir(parents=True, exist_ok=True)
-        state_file.write_text(json.dumps({"level": level}), encoding="utf-8")
+        state_file.write_text(json.dumps({"level": level, "worktrees_warned": worktrees_over}), encoding="utf-8")
     except OSError as error:
         print(f"sysclean: could not save watch state: {error}", file=sys.stderr)
     print(f"{human(free)} free on {path}: {level}")

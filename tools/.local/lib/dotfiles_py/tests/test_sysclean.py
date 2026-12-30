@@ -454,6 +454,9 @@ class WatchTest(TempHome):
         plans = patch.object(sysclean, "plan_rules", return_value=[])
         plans.start()
         self.addCleanup(plans.stop)
+        wt_disc = patch.object(sysclean.worktrees, "discover", return_value=[])
+        wt_disc.start()
+        self.addCleanup(wt_disc.stop)
 
     def check(self, free_gib: float) -> None:
         fake = type("Usage", (), {"free": int(free_gib * GIB)})
@@ -500,6 +503,19 @@ class WatchTest(TempHome):
         state.write_text("not json")
         self.check(20)
         self.assertEqual(len(self.posts), 1)
+
+    def test_notifies_once_when_worktrees_exceed_limit(self) -> None:
+        fake_trees = [Path(f"/w/{i}") for i in range(16)]
+        with patch.object(sysclean.worktrees, "discover", return_value=fake_trees):
+            self.check(100)
+            self.check(100)
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.posts[0][1]["key"], "sysclean-worktrees")
+        # Dropping back under limit re-arms it
+        self.check(100)
+        with patch.object(sysclean.worktrees, "discover", return_value=fake_trees):
+            self.check(100)
+        self.assertEqual(len(self.posts), 2)
 
 
 class SummaryTest(unittest.TestCase):
